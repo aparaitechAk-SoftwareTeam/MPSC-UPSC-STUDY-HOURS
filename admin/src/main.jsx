@@ -14,6 +14,7 @@ import Sessions from '@/pages/Sessions';
 import Students from '@/pages/Students';
 import StudentDetails from '@/pages/StudentDetails';
 import Tickets from '@/pages/Tickets';
+import PremiumManagement from '@/pages/PremiumManagement';
 import SignIn from '@/pages/SignIn';
 import { initProfileFromUser, signOutProfile } from '@/lib/profile-store';
 
@@ -383,6 +384,9 @@ function App() {
 
         {/* Management Screen: Ticket Management */}
         <Route path="/tickets" element={<Tickets onSignOut={handleSignOut} />} />
+
+        {/* Management Screen: Premium Subscription Management */}
+        <Route path="/premium" element={<PremiumManagement onSignOut={handleSignOut} />} />
 
         {/* Profile: identity from GET /api/me; edits & preferences are localStorage-only */}
         <Route path="/profile" element={<Profile onSignOut={handleSignOut} />} />

@@ -4,6 +4,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 let customApiBase = null;
 let cachedApiBase = null;
 
+export const PRODUCTION_CLOUD_API = 'https://mpsc-upsc-study-hours.onrender.com/api';
+
 // Immediately restore saved server IP from local storage
 AsyncStorage.getItem('@abhyas_custom_api_base').then((saved) => {
   if (saved && saved.trim()) {
@@ -66,7 +68,10 @@ export const getCandidateApiUrls = () => {
     candidates.push(process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/+$/, ''));
   }
 
-  // 4. Metro Bundler dynamic host (Expo Go on physical mobile devices / emulators)
+  // 4. Production Cloud Backend: Universal 24/7 access from ANY network, mobile 4G/5G data, or Wi-Fi
+  candidates.push(PRODUCTION_CLOUD_API);
+
+  // 5. Metro Bundler dynamic host (Expo Go on physical mobile devices / emulators)
   // In Expo Go, scriptURL contains the EXACT current IP of the development PC on WHATEVER Wi-Fi it is currently on!
   const scriptURL = NativeModules?.SourceCode?.scriptURL;
   if (scriptURL) {
@@ -76,17 +81,20 @@ export const getCandidateApiUrls = () => {
     }
   }
 
-  // 5. Common Mobile Hotspot Gateways (Windows Mobile Hotspot, Android Hotspot, iOS Hotspot)
+  // 6. Current local development PC IP
+  candidates.push('http://192.168.1.5:4000/api');
+
+  // 7. Common Mobile Hotspot Gateways (Windows Mobile Hotspot, Android Hotspot, iOS Hotspot)
   candidates.push('http://192.168.137.1:4000/api'); // Windows Mobile Hotspot default host gateway
   candidates.push('http://192.168.43.1:4000/api');  // Android Hotspot default gateway
   candidates.push('http://172.20.10.1:4000/api');   // iOS Personal Hotspot default gateway
 
-  // 6. Android emulator loopback alias
+  // 8. Android emulator loopback alias
   if (Platform.OS === 'android') {
     candidates.push('http://10.0.2.2:4000/api');
   }
 
-  // 7. Standard local loopback endpoints
+  // 9. Standard local loopback endpoints
   candidates.push('http://localhost:4000/api');
   candidates.push('http://127.0.0.1:4000/api');
 
@@ -114,7 +122,7 @@ export const getApiBase = () => {
   if (process.env.EXPO_PUBLIC_API_URL && typeof process.env.EXPO_PUBLIC_API_URL === 'string' && process.env.EXPO_PUBLIC_API_URL.trim()) {
     return process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/+$/, '');
   }
-  return getCandidateApiUrls()[0] || 'http://localhost:4000/api';
+  return PRODUCTION_CLOUD_API;
 };
 
 export const setApiBase = (url) => {
@@ -124,14 +132,19 @@ export const setApiBase = (url) => {
 /**
  * Quick ping to test if a given API base URL is reachable and healthy.
  */
-export async function testApiConnection(baseUrl) {
+export async function testApiConnection(baseUrl, customTimeout) {
   try {
     const clean = (baseUrl || getApiBase()).replace(/\/+$/, '');
+    const isCloud = clean.startsWith('https://') || clean.includes('onrender.com');
+    const timeoutMs = customTimeout || (isCloud ? 10000 : 2500);
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), timeoutMs);
     const res = await fetch(`${clean}/health`, {
       method: 'GET',
       headers: { 'Accept': 'application/json' },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined
+      signal: controller.signal
     });
+    clearTimeout(tid);
     return res.ok;
   } catch (err) {
     return false;
@@ -140,8 +153,8 @@ export async function testApiConnection(baseUrl) {
 
 /**
  * Smart, resilient API fetch that automatically fails over between candidates.
- * Uses fast adaptive timeout (1.5s) when probing failover candidates so Wi-Fi switching
- * is immediate and never freezes the user interface.
+ * Remote cloud URLs get up to 15s to tolerate mobile carrier latency and Render cold start.
+ * Local candidates get fast 2s timeout so offline failover is instantaneous.
  */
 export async function smartApiFetch(route, options = {}) {
   const path = route.startsWith('/') ? route : '/' + route;
@@ -158,9 +171,9 @@ export async function smartApiFetch(route, options = {}) {
     const base = candidates[i];
     const fullUrl = base + path;
 
-    // Fast adaptive timeout: 1.5s for probing candidates so Wi-Fi switching is instantaneous
-    const maxTimeout = Platform.OS === 'web' ? 2500 : 3500;
-    const timeoutMs = options.timeout || (candidates.length > 1 && i < candidates.length - 1 ? 1500 : maxTimeout);
+    const isCloud = base.startsWith('https://') || base.includes('onrender.com');
+    const defaultTimeout = isCloud ? 15000 : (candidates.length > 1 && i < candidates.length - 1 ? 2000 : 4000);
+    const timeoutMs = options.timeout || defaultTimeout;
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -186,7 +199,7 @@ export async function smartApiFetch(route, options = {}) {
       }
       // If customApiBase was unreachable on this Wi-Fi, remove it so future requests don't hang!
       if (base === customApiBase) {
-        console.warn('[smartApiFetch] Custom API base unreachable on this Wi-Fi, falling back to auto-detect:', customApiBase);
+        console.warn('[smartApiFetch] Custom API base unreachable, falling back:', customApiBase);
         customApiBase = null;
       }
       continue;
@@ -194,13 +207,14 @@ export async function smartApiFetch(route, options = {}) {
   }
 
   if (lastError && (lastError.name === 'AbortError' || String(lastError.message).toLowerCase().includes('abort'))) {
-    throw new Error('Connection timed out. Please verify your Wi-Fi or server status.');
+    throw new Error('Connection timed out. Please check your internet connection and try again.');
   }
 
   throw lastError || new Error(`Cannot connect to server across network. Tried: ${candidates.join(', ')}`);
 }
 
 export default {
+  PRODUCTION_CLOUD_API,
   getCandidateApiUrls,
   getApiBase,
   setApiBase,

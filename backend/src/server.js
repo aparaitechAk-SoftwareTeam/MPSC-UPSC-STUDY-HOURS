@@ -22,7 +22,8 @@ const {
     Session,
     Notification,
     Ticket,
-    TopicProgress
+    TopicProgress,
+    Subscription
 } = require('./models');
 
 process.on('uncaughtException', (err) => {
@@ -54,7 +55,12 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With', 'Access-Control-Request-Private-Network']
 }));
 
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({
+  limit: '2mb',
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  }
+}));
 
 if (process.env.NODE_ENV === 'production' &&
     (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32)) {
@@ -655,6 +661,37 @@ app.get(['/api/me', '/api/users/me'], auth(), async (req, res) => {
             () => (readJsonDb().users || []).find(x => x.id === req.user.id)
         );
         if (!u) return res.status(404).json({ error: 'User not found' });
+
+        // Authoritative synchronization with Subscription collection
+        try {
+            if (Subscription) {
+                const now = new Date();
+                const activeSub = await Subscription.findOne({
+                    userId: u.id,
+                    status: 'active',
+                    expiryDate: { $gt: now }
+                }).sort({ expiryDate: -1 });
+
+                if (activeSub) {
+                    const expiryIso = activeSub.expiryDate.toISOString();
+                    if (u.subscriptionTier !== 'premium' || u.subscriptionPlan !== activeSub.planName || u.subscriptionExpiresAt !== expiryIso) {
+                        u.subscriptionTier = 'premium';
+                        u.subscriptionPlan = activeSub.planName;
+                        u.subscriptionExpiresAt = expiryIso;
+                        await u.save?.().catch(() => {});
+                    }
+                } else {
+                    if (u.subscriptionTier && u.subscriptionTier !== 'free') {
+                        u.subscriptionTier = 'free';
+                        u.subscriptionExpiresAt = '';
+                        await u.save?.().catch(() => {});
+                    }
+                }
+            }
+        } catch (subErr) {
+            console.warn('[Sync Subscription in /api/me warning]:', subErr.message);
+        }
+
         res.json({ user: publicUser(u) });
     } catch (err) {
         res.status(500).json({ error: 'Failed to retrieve profile' });
@@ -1673,6 +1710,20 @@ app.post('/api/admin/notifications', auth('admin'), async (req, res) => {
 });
 
 // -------------------------------------------------------------
+// Premium Subscription & Payment Management APIs
+// -------------------------------------------------------------
+const premiumRoutes = require('./routes/premiumRoutes');
+app.use('/api', (req, res, next) => {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    try {
+      const token = authHeader.replace(/^Bearer /, '');
+      req.user = jwt.verify(token, secret);
+    } catch (_) {}
+  }
+  next();
+}, premiumRoutes);
+
 // Server Initialization
 // -------------------------------------------------------------
 const port = process.env.PORT || 4000;
