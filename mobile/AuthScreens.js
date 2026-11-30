@@ -285,9 +285,9 @@ export default function AuthScreens({
       setInternalDark((prev) => {
         const next = !prev;
         if (Platform.OS === "web" && typeof localStorage !== "undefined") {
-          try { localStorage.setItem("abhyas_dark_theme", String(next)); } catch {}
+          try { localStorage.setItem("abhyas_dark_theme", String(next)); } catch { }
         }
-        AsyncStorage.setItem("abhyas_dark_theme", String(next)).catch(() => {});
+        AsyncStorage.setItem("abhyas_dark_theme", String(next)).catch(() => { });
         return next;
       });
     }
@@ -413,10 +413,11 @@ export default function AuthScreens({
     }
   }
 
-  // --- Initiate Sign Up: Send OTP ---
+  // --- Initiate Sign Up: Create unverified user & send OTP via Resend ---
   async function handleStartSignUp() {
     setLocalError("");
-    const trimmedEmail = email.trim();
+    setNoticeMsg("");
+    const trimmedEmail = email.trim().toLowerCase();
     if (!trimmedEmail || !isEmailValid(trimmedEmail)) {
       setLocalError("Please enter a valid email address.");
       return;
@@ -424,11 +425,6 @@ export default function AuthScreens({
 
     if (!name.trim() || !trimmedEmail || !password) {
       setLocalError("Please complete all registration fields.");
-      return;
-    }
-
-    if (!isEmailValid(trimmedEmail)) {
-      setLocalError("Please enter a valid email address.");
       return;
     }
 
@@ -444,17 +440,70 @@ export default function AuthScreens({
 
     setIsLocalSubmitting(true);
     try {
-      const result = await requestOtp(trimmedEmail, "signup");
-      if (result) {
-        setOtp("");
-        setScreen("verify-otp");
+      const res = await smartApiFetch("/auth/signup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          email: trimmedEmail,
+          password,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.delivered === false) {
+        throw new Error(data.error || "Unable to send verification code");
       }
+
+      setTimerSeconds(data.cooldownSeconds || 30);
+      setCanResend(false);
+      setOtp("");
+      setNoticeMsg(
+        data.message ||
+          `Verification code sent to ${trimmedEmail}. Please check your inbox and spam folder.`
+      );
+      setScreen("verify-otp");
+    } catch (e) {
+      const msg = (e.message && e.message.includes("fetch"))
+        ? "Unable to reach server. Please check your internet connection and try again."
+        : e.message;
+      setLocalError(msg || "Signup failed");
     } finally {
       setIsLocalSubmitting(false);
     }
   }
 
-  // --- Complete Sign Up after OTP ---
+  // --- Resend Signup OTP ---
+  async function handleResendSignUpOtp() {
+    setLocalError("");
+    setNoticeMsg("");
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!trimmedEmail) {
+      setLocalError("Email address is missing.");
+      return;
+    }
+    setIsLocalSubmitting(true);
+    try {
+      const res = await smartApiFetch("/auth/resend-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: trimmedEmail }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.delivered === false) {
+        throw new Error(data.error || "Unable to resend verification code");
+      }
+      setTimerSeconds(data.cooldownSeconds || 30);
+      setCanResend(false);
+      setOtp("");
+      setNoticeMsg(data.message || `A new verification code has been sent to ${trimmedEmail}.`);
+    } catch (e) {
+      setLocalError(e.message || "Failed to resend verification code");
+    } finally {
+      setIsLocalSubmitting(false);
+    }
+  }
+
+  // --- Complete Sign Up: Verify Email OTP ---
   async function handleCompleteSignUp(otpCode = otp) {
     setLocalError("");
     const cleaned = String(otpCode || "").replace(/\D/g, "");
@@ -466,35 +515,22 @@ export default function AuthScreens({
     setIsLocalSubmitting(true);
     try {
       const cleanEmail = email.trim().toLowerCase();
-      const vRes = await smartApiFetch("/auth/verify-otp", {
+      const vRes = await smartApiFetch("/auth/verify-email", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target: cleanEmail, code: cleaned, otp: cleaned }),
+        body: JSON.stringify({ email: cleanEmail, code: cleaned, otp: cleaned }),
       });
       const vData = await vRes.json();
       if (!vRes.ok) throw new Error(vData.error || "Invalid verification code");
 
-      // Complete registration via API
-      const regRes = await smartApiFetch("/auth/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name.trim(),
-          email: cleanEmail,
-          password,
-        }),
-      });
-      const regData = await regRes.json();
-      if (!regRes.ok) throw new Error(regData.error || "Registration failed");
-
       if (typeof onLogin === "function") {
         await onLogin({
-          token: regData.token,
-          user: regData.user,
+          token: vData.token,
+          user: vData.user,
         });
       }
     } catch (e) {
-      setLocalError(e.message || "Registration failed");
+      setLocalError(e.message || "Email verification failed");
     } finally {
       setIsLocalSubmitting(false);
     }
@@ -748,7 +784,7 @@ export default function AuthScreens({
             zIndex: 999,
           }}
         >
-<TouchableOpacity
+          <TouchableOpacity
             onPress={handleToggleTheme}
             activeOpacity={0.8}
             accessibilityLabel={isDark ? "Switch to Day Mode" : "Switch to Night Mode"}
@@ -1097,7 +1133,7 @@ export default function AuthScreens({
 
                 <View style={styles.resendRow}>
                   {canResend ? (
-                    <TouchableOpacity onPress={() => handleStartSignUp()} disabled={isLocalSubmitting}>
+                    <TouchableOpacity onPress={handleResendSignUpOtp} disabled={isLocalSubmitting}>
                       <Text style={[styles.resendLink, { color: theme.resendLink }]}>Resend Code Now</Text>
                     </TouchableOpacity>
                   ) : (
