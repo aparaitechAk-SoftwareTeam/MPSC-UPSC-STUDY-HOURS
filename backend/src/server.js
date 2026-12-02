@@ -19,7 +19,8 @@ const {
     Notification,
     Ticket,
     TopicProgress,
-    Subscription
+    Subscription,
+    Otp
 } = require('./models');
 
 process.on('uncaughtException', (err) => {
@@ -146,9 +147,9 @@ function writeJsonDb(data) {
     }
 }
 
-// In-memory OTP storage with TTL & rate limiting (stores ONLY hashed OTPs)
-const otpStore = new Map();
+// MongoDB-backed OTP storage with 5-minute TTL & rate limiting (stores ONLY hashed OTPs)
 const otpRateLimitStore = new Map();
+const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 const OTP_COOLDOWN_MS = 30 * 1000;
 const OTP_WINDOW_MS = 60 * 60 * 1000;
 const OTP_MAX_REQUESTS_PER_WINDOW = 5;
@@ -169,8 +170,65 @@ function verifyHashedOtp(target, code, expectedHash) {
     return crypto.timingSafeEqual(candidate, expected);
 }
 
+async function getOtpRecord(email) {
+    const key = String(email || '').trim().toLowerCase();
+    if (!key) return null;
+    return withDb(
+        () => Otp.findOne({ email: key }).lean(),
+        () => (readJsonDb().otps || []).find(o => o.email === key) || null
+    );
+}
+
+async function saveOtpRecord(email, fields) {
+    const key = String(email || '').trim().toLowerCase();
+    const doc = { email: key, ...fields };
+    return withDb(
+        async () => {
+            await Otp.findOneAndUpdate(
+                { email: key },
+                { $set: doc },
+                { upsert: true, new: true }
+            );
+            const db = readJsonDb();
+            db.otps = db.otps || [];
+            const idx = db.otps.findIndex(o => o.email === key);
+            if (idx !== -1) db.otps[idx] = doc;
+            else db.otps.push(doc);
+            writeJsonDb(db);
+            return doc;
+        },
+        () => {
+            const db = readJsonDb();
+            db.otps = db.otps || [];
+            const idx = db.otps.findIndex(o => o.email === key);
+            if (idx !== -1) db.otps[idx] = doc;
+            else db.otps.push(doc);
+            writeJsonDb(db);
+            return doc;
+        }
+    );
+}
+
+async function deleteOtpRecord(email) {
+    const key = String(email || '').trim().toLowerCase();
+    if (!key) return;
+    return withDb(
+        async () => {
+            await Otp.deleteOne({ email: key });
+            const db = readJsonDb();
+            db.otps = (db.otps || []).filter(o => o.email !== key);
+            writeJsonDb(db);
+        },
+        () => {
+            const db = readJsonDb();
+            db.otps = (db.otps || []).filter(o => o.email !== key);
+            writeJsonDb(db);
+        }
+    );
+}
+
 function buildVerificationEmail(code, purposeLabel = 'Email Verification') {
-    const text = `Abhyas Tracker – ${purposeLabel}\n\nYour verification code is:\n${code}\n\nThis code expires in 10 minutes. Please do not share this code with anyone.`;
+    const text = `Abhyas Tracker – ${purposeLabel}\n\nYour verification code is:\n${code}\n\nThis code expires in 5 minutes. Please do not share this code with anyone.`;
     const html = `
     <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
       <h2 style="color: #059669; margin-top: 0; text-align: center;">Abhyas Tracker – ${purposeLabel}</h2>
@@ -180,85 +238,64 @@ function buildVerificationEmail(code, purposeLabel = 'Email Verification') {
           ${code}
         </span>
       </div>
-      <p style="color: #64748b; font-size: 13px; text-align: center;">This code expires in 10 minutes. Please do not share this code with anyone.</p>
+      <p style="color: #64748b; font-size: 13px; text-align: center;">This code expires in 5 minutes. Please do not share this code with anyone.</p>
     </div>
   `;
     return { text, html };
 }
 
-// Configure optional Nodemailer SMTP fallback Transport
-let realTransporter = null;
-if (process.env.SMTP_USER && process.env.SMTP_PASS) {
-    realTransporter = nodemailer.createTransport({
-        host: process.env.SMTP_HOST || 'smtp.gmail.com',
-        port: Number(process.env.SMTP_PORT) || 587,
-        secure: process.env.SMTP_SECURE === 'true' || process.env.SMTP_PORT === '465',
-        auth: {
-            user: process.env.SMTP_USER,
-            pass: process.env.SMTP_PASS,
-        },
-        tls: { rejectUnauthorized: false }
-    });
+// Configure Gmail SMTP Transport via Nodemailer
+function getGmailTransporter() {
+    const gmailUser = process.env.GMAIL_USER || process.env.SMTP_USER;
+    const gmailPass = process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS;
+    if (!gmailUser || !gmailPass) return null;
+
+    const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
+    const smtpPort = Number(process.env.SMTP_PORT) || 465;
+    const smtpSecure = process.env.SMTP_SECURE !== undefined
+        ? process.env.SMTP_SECURE === 'true'
+        : smtpPort === 465;
+
+    return {
+        gmailUser,
+        transporter: nodemailer.createTransport({
+            host: smtpHost,
+            port: smtpPort,
+            secure: smtpSecure,
+            auth: {
+                user: gmailUser,
+                pass: gmailPass,
+            }
+        })
+    };
 }
 
 async function sendRealEmail(to, subject, html, text) {
-    const resendApiKey = process.env.RESEND_API_KEY;
-    const emailFrom = process.env.EMAIL_FROM || process.env.SMTP_FROM || 'Abhyas Tracker <onboarding@resend.dev>';
-
-    if (resendApiKey) {
-        try {
-            const resendUrl = process.env.RESEND_API_URL || 'https://api.resend.com/emails';
-            const resp = await fetch(resendUrl, {
-                method: 'POST',
-                headers: {
-                    Authorization: `Bearer ${resendApiKey}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    from: emailFrom,
-                    to: [to],
-                    subject,
-                    html,
-                    text
-                })
-            });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok) {
-                const errMsg = data?.message || data?.error || `Resend API error (HTTP ${resp.status})`;
-                console.error(`[EMAIL DISPATCH - RESEND ERROR] Failed to send to ${to}: ${errMsg}`);
-                return { sent: false, provider: 'resend', error: errMsg };
-            }
-            console.log(`[EMAIL DISPATCH - RESEND SUCCESS] Sent to: ${to} | Id: ${data?.id || 'ok'}`);
-            return { sent: true, provider: 'resend', messageId: data?.id };
-        } catch (err) {
-            console.error(`[EMAIL DISPATCH - RESEND ERROR] Failed to send to ${to}:`, err.message);
-            return { sent: false, provider: 'resend', error: err.message };
-        }
+    const smtpConfig = getGmailTransporter();
+    if (!smtpConfig) {
+        console.warn(`[EMAIL DISPATCH - NOT CONFIGURED] GMAIL_USER or GMAIL_APP_PASSWORD missing. Could not send email to: ${to}`);
+        return {
+            sent: false,
+            notConfigured: true,
+            error: 'Email service (Gmail SMTP) is not configured on the server. Please set GMAIL_USER and GMAIL_APP_PASSWORD.'
+        };
     }
 
-    if (realTransporter) {
-        try {
-            const info = await realTransporter.sendMail({
-                from: emailFrom,
-                to,
-                subject,
-                html,
-                text
-            });
-            console.log(`[EMAIL DISPATCH - SMTP SUCCESS] Sent to: ${to} | MsgId: ${info.messageId}`);
-            return { sent: true, provider: 'smtp', messageId: info.messageId };
-        } catch (err) {
-            console.error(`[EMAIL DISPATCH - SMTP ERROR] Failed to send to ${to}:`, err.message);
-            return { sent: false, provider: 'smtp', error: err.message };
-        }
+    const fromAddress = process.env.GMAIL_FROM || process.env.SMTP_FROM || `"Abhyas Tracker" <${smtpConfig.gmailUser}>`;
+    try {
+        const info = await smtpConfig.transporter.sendMail({
+            from: fromAddress,
+            to,
+            subject,
+            html,
+            text
+        });
+        console.log(`[EMAIL DISPATCH - GMAIL SMTP SUCCESS] Sent to: ${to} | MsgId: ${info.messageId}`);
+        return { sent: true, provider: 'gmail-smtp', messageId: info.messageId };
+    } catch (err) {
+        console.error(`[EMAIL DISPATCH - GMAIL SMTP ERROR] Failed to send to ${to}:`, err.message);
+        return { sent: false, provider: 'gmail-smtp', error: err.message };
     }
-
-    console.warn(`[EMAIL DISPATCH - NOT CONFIGURED] RESEND_API_KEY missing. Could not send email to: ${to}`);
-    return {
-        sent: false,
-        notConfigured: true,
-        error: 'Email service (Resend) is not configured on the server. Please set RESEND_API_KEY and EMAIL_FROM.'
-    };
 }
 
 function auth(role) {
@@ -366,7 +403,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
     }
 
     const code = String(crypto.randomInt(100000, 999999));
-    const expiresAt = now + 10 * 60 * 1000; // 10 minutes
+    const expiresAt = now + OTP_EXPIRY_MS; // 5 minutes
     const purposeLabel = type === 'login' ? 'Instant Sign In' : (type === 'signup' ? 'Email Verification' : 'Password Reset');
     const { text: emailText, html: emailHtml } = buildVerificationEmail(code, purposeLabel);
 
@@ -388,7 +425,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
 
         if (user && user.email) {
             recipientEmail = user.email.toLowerCase();
-            otpStore.set(recipientEmail, {
+            await saveOtpRecord(recipientEmail, {
                 otpHash: hashOtp(recipientEmail, code),
                 userId: user.id,
                 type,
@@ -412,8 +449,24 @@ app.post('/api/auth/send-otp', async (req, res) => {
             });
         }
     } else {
-        otpStore.set(cleanTarget, {
+        if (type === 'forgot' || type === 'reset-password' || type === 'login') {
+            try {
+                const existing = await withDb(
+                    () => User.findOne({ email: cleanTarget }),
+                    () => (readJsonDb().users || []).find(u => u.email && u.email.toLowerCase() === cleanTarget)
+                );
+                if (!existing) {
+                    return res.status(404).json({
+                        success: false,
+                        delivered: false,
+                        error: `No registered account found for ${cleanTarget}.`
+                    });
+                }
+            } catch { }
+        }
+        await saveOtpRecord(cleanTarget, {
             otpHash: hashOtp(cleanTarget, code),
+            userId: '',
             type,
             method,
             expiresAt,
@@ -424,16 +477,16 @@ app.post('/api/auth/send-otp', async (req, res) => {
     }
 
     if (!emailResult.sent) {
-        otpStore.delete(cleanTarget);
+        await deleteOtpRecord(cleanTarget);
         if (recipientEmail && recipientEmail !== cleanTarget) {
-            otpStore.delete(recipientEmail);
+            await deleteOtpRecord(recipientEmail);
         }
         const statusCode = emailResult.notConfigured ? 503 : 502;
         return res.status(statusCode).json({
             success: false,
             delivered: false,
             error: emailResult.notConfigured
-                ? 'Verification email could not be sent because the email service (Resend) is not configured on the server.'
+                ? 'Verification email could not be sent because Gmail SMTP is not configured on the server.'
                 : `Failed to deliver verification email to ${recipientEmail}. Please check your email address and try again.`
         });
     }
@@ -453,33 +506,33 @@ app.post('/api/auth/send-otp', async (req, res) => {
     });
 });
 
-app.post('/api/auth/verify-otp', (req, res) => {
+app.post('/api/auth/verify-otp', async (req, res) => {
     const { target } = req.body || {};
     const code = req.body?.code || req.body?.otp;
     const cleanTarget = String(target || '').trim().toLowerCase();
     const cleanCode = String(code || '').trim();
 
-    const record = otpStore.get(cleanTarget);
+    const record = await getOtpRecord(cleanTarget);
     if (!record || record.verified || !record.otpHash) {
         return res.status(400).json({ error: 'No active code found for this account. Please request a new code.' });
     }
 
     if (Date.now() > record.expiresAt) {
-        otpStore.delete(cleanTarget);
+        await deleteOtpRecord(cleanTarget);
         return res.status(400).json({ error: 'Verification code has expired. Please request a new code.' });
     }
 
     if (!verifyHashedOtp(cleanTarget, cleanCode, record.otpHash)) {
-        record.attempts = (record.attempts || 0) + 1;
-        if (record.attempts >= OTP_MAX_VERIFY_ATTEMPTS) {
-            otpStore.delete(cleanTarget);
+        const nextAttempts = (record.attempts || 0) + 1;
+        if (nextAttempts >= OTP_MAX_VERIFY_ATTEMPTS) {
+            await deleteOtpRecord(cleanTarget);
             return res.status(429).json({ error: 'Too many incorrect attempts. Please request a new verification code.' });
         }
+        await saveOtpRecord(cleanTarget, { ...record, attempts: nextAttempts });
         return res.status(400).json({ error: 'Incorrect verification code. Please check and try again.' });
     }
 
-    record.otpHash = null;
-    record.verified = true;
+    await saveOtpRecord(cleanTarget, { ...record, otpHash: null, verified: true });
     res.json({ success: true, verified: true });
 });
 
@@ -489,12 +542,12 @@ app.post('/api/auth/login-otp', async (req, res) => {
     const cleanTarget = String(target || '').trim().toLowerCase();
     const cleanCode = String(code || '').trim();
 
-    const record = otpStore.get(cleanTarget);
+    const record = await getOtpRecord(cleanTarget);
     if (!record || Date.now() > record.expiresAt || !verifyHashedOtp(cleanTarget, cleanCode, record.otpHash)) {
         return res.status(401).json({ error: 'Invalid or expired OTP code.' });
     }
 
-    otpStore.delete(cleanTarget);
+    await deleteOtpRecord(cleanTarget);
 
     try {
         const cleanDigits = cleanTarget.replace(/\D/g, '');
@@ -534,12 +587,12 @@ app.post('/api/auth/reset-password', async (req, res) => {
         return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
     }
 
-    const record = otpStore.get(cleanTarget);
+    const record = await getOtpRecord(cleanTarget);
     if (!record || Date.now() > record.expiresAt || (!record.verified && !verifyHashedOtp(cleanTarget, cleanCode, record.otpHash))) {
         return res.status(400).json({ error: 'Invalid or expired verification session. Please verify your OTP again.' });
     }
 
-    otpStore.delete(cleanTarget);
+    await deleteOtpRecord(cleanTarget);
 
     try {
         const cleanDigits = cleanTarget.replace(/\D/g, '');
@@ -640,7 +693,7 @@ app.post('/api/auth/register', async (req, res) => {
             return res.status(409).json({ error: 'Email already registered' });
         }
         const createdUser = registered.user;
-        otpStore.delete(normalizedEmail);
+        await deleteOtpRecord(normalizedEmail);
         const token = jwt.sign({ id: createdUser.id, role: createdUser.role }, secret, { expiresIn: '7d' });
         return res.status(201).json({ token, user: publicUser(createdUser) });
     } catch (err) {
@@ -649,7 +702,7 @@ app.post('/api/auth/register', async (req, res) => {
 });
 
 // -------------------------------------------------------------
-// Student Signup with Email OTP Verification (Hashed OTP + Resend)
+// Student Signup with Email OTP Verification (Hashed OTP + Gmail SMTP)
 // -------------------------------------------------------------
 app.post('/api/auth/signup', async (req, res) => {
     try {
@@ -661,6 +714,15 @@ app.post('/api/auth/signup', async (req, res) => {
         const normalizedEmail = String(email).trim().toLowerCase();
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
             return res.status(400).json({ error: 'Please enter a valid email address.' });
+        }
+
+        const existingUser = await withDb(
+            () => User.findOne({ email: normalizedEmail }),
+            () => (readJsonDb().users || []).find(u => u.email && u.email.toLowerCase() === normalizedEmail)
+        );
+
+        if (existingUser && existingUser.emailVerified !== false) {
+            return res.status(409).json({ error: 'Email already registered. Please sign in instead.' });
         }
 
         const now = Date.now();
@@ -688,16 +750,8 @@ app.post('/api/auth/signup', async (req, res) => {
         }
 
         const cleanPhone = String(phone || mobile || '').trim();
-        const hash = bcrypt.hashSync(String(password), 10);
-
-        const existingUser = await withDb(
-            () => User.findOne({ email: normalizedEmail }),
-            () => (readJsonDb().users || []).find(u => u.email && u.email.toLowerCase() === normalizedEmail)
-        );
-
-        if (existingUser && existingUser.emailVerified !== false) {
-            return res.status(409).json({ error: 'Email already registered. Please sign in instead.' });
-        }
+        const cleanPass = String(password || '').trim();
+        const hash = bcrypt.hashSync(cleanPass, 10);
 
         let targetUser = existingUser;
         let createdNew = false;
@@ -765,10 +819,10 @@ app.post('/api/auth/signup', async (req, res) => {
             );
         }
 
-        // Generate secure 6-digit OTP and store ONLY hashed OTP
+        // Generate secure 6-digit OTP and store ONLY hashed OTP in MongoDB (5-minute expiry)
         const code = String(crypto.randomInt(100000, 999999));
-        const expiresAt = now + 10 * 60 * 1000; // 10 minutes
-        otpStore.set(normalizedEmail, {
+        const expiresAt = now + OTP_EXPIRY_MS;
+        await saveOtpRecord(normalizedEmail, {
             otpHash: hashOtp(normalizedEmail, code),
             userId: targetUser.id,
             type: 'signup',
@@ -782,7 +836,7 @@ app.post('/api/auth/signup', async (req, res) => {
         const emailResult = await sendRealEmail(normalizedEmail, 'Abhyas Tracker – Email Verification', emailHtml, emailText);
 
         if (!emailResult.sent) {
-            otpStore.delete(normalizedEmail);
+            await deleteOtpRecord(normalizedEmail);
             if (createdNew) {
                 // Roll back unverified user if initial email could not be dispatched
                 await withDb(
@@ -804,7 +858,7 @@ app.post('/api/auth/signup', async (req, res) => {
                 success: false,
                 delivered: false,
                 error: emailResult.notConfigured
-                    ? 'Verification email could not be sent because the email service (Resend) is not configured on the server.'
+                    ? 'Verification email could not be sent because Gmail SMTP is not configured on the server.'
                     : `Failed to deliver verification email to ${normalizedEmail}. Please check your email address and try again.`
             });
         }
@@ -837,27 +891,28 @@ app.post('/api/auth/verify-email', async (req, res) => {
             return res.status(400).json({ error: 'Email and 6-digit verification code are required.' });
         }
 
-        const record = otpStore.get(cleanEmail);
+        const record = await getOtpRecord(cleanEmail);
         if (!record || !record.otpHash) {
             return res.status(400).json({ error: 'No active verification code found. Please request a new code.' });
         }
 
         if (Date.now() > record.expiresAt) {
-            otpStore.delete(cleanEmail);
+            await deleteOtpRecord(cleanEmail);
             return res.status(400).json({ error: 'Verification code has expired. Please request a new code.' });
         }
 
         if (!verifyHashedOtp(cleanEmail, cleanCode, record.otpHash)) {
-            record.attempts = (record.attempts || 0) + 1;
-            if (record.attempts >= OTP_MAX_VERIFY_ATTEMPTS) {
-                otpStore.delete(cleanEmail);
+            const nextAttempts = (record.attempts || 0) + 1;
+            if (nextAttempts >= OTP_MAX_VERIFY_ATTEMPTS) {
+                await deleteOtpRecord(cleanEmail);
                 return res.status(429).json({ error: 'Too many incorrect attempts. Please request a new verification code.' });
             }
+            await saveOtpRecord(cleanEmail, { ...record, attempts: nextAttempts });
             return res.status(400).json({ error: 'Incorrect verification code. Please check and try again.' });
         }
 
         // Invalidate/delete OTP immediately after successful verification
-        otpStore.delete(cleanEmail);
+        await deleteOtpRecord(cleanEmail);
 
         const verifiedUser = await withDb(
             async () => {
@@ -946,10 +1001,10 @@ app.post('/api/auth/resend-otp', async (req, res) => {
             return res.status(409).json({ error: 'This email is already verified. Please sign in.' });
         }
 
-        // Generate new OTP (invalidates any previous OTP in otpStore)
+        // Generate new OTP (invalidates any previous OTP in MongoDB)
         const code = String(crypto.randomInt(100000, 999999));
-        const expiresAt = now + 10 * 60 * 1000;
-        otpStore.set(cleanEmail, {
+        const expiresAt = now + OTP_EXPIRY_MS;
+        await saveOtpRecord(cleanEmail, {
             otpHash: hashOtp(cleanEmail, code),
             userId: user.id,
             type: 'signup',
@@ -963,13 +1018,13 @@ app.post('/api/auth/resend-otp', async (req, res) => {
         const emailResult = await sendRealEmail(cleanEmail, 'Abhyas Tracker – Email Verification', emailHtml, emailText);
 
         if (!emailResult.sent) {
-            otpStore.delete(cleanEmail);
+            await deleteOtpRecord(cleanEmail);
             const statusCode = emailResult.notConfigured ? 503 : 502;
             return res.status(statusCode).json({
                 success: false,
                 delivered: false,
                 error: emailResult.notConfigured
-                    ? 'Verification email could not be sent because the email service (Resend) is not configured on the server.'
+                    ? 'Verification email could not be sent because Gmail SMTP is not configured on the server.'
                     : `Failed to deliver verification email to ${cleanEmail}. Please try again.`
             });
         }
@@ -2520,6 +2575,25 @@ app.delete('/api/admin/subscriptions/:id', auth('admin'), async (req, res) => {
         console.error('[Admin Subscriptions] DELETE error:', err.message);
         res.status(500).json({ error: 'Failed to delete subscription' });
     }
+});
+
+// -------------------------------------------------------------
+// API 404 & JSON Error Handlers (Never return HTML for /api/*)
+// -------------------------------------------------------------
+app.use('/api', (req, res) => {
+    res.status(404).json({
+        success: false,
+        error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+    });
+});
+
+app.use((err, req, res, next) => {
+    console.error('[API Error]', err?.message || err);
+    if (res.headersSent) return next(err);
+    res.status(err?.status || 500).json({
+        success: false,
+        error: err?.message || 'Internal server error'
+    });
 });
 
 // -------------------------------------------------------------

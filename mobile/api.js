@@ -213,6 +213,20 @@ export async function smartApiFetch(route, options = {}) {
   throw lastError || new Error(`Cannot connect to server across network. Tried: ${candidates.join(', ')}`);
 }
 
+export async function parseJsonSafe(res) {
+  const raw = await res.text();
+  if (!raw || !raw.trim()) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {
+      success: false,
+      _nonJson: true,
+      error: `Unexpected server response (HTTP ${res.status}). Please verify the backend API URL and deployment.`
+    };
+  }
+}
+
 export default {
   PRODUCTION_CLOUD_API,
   getCandidateApiUrls,
@@ -221,5 +235,6 @@ export default {
   setCustomApiBase,
   getCustomApiBase,
   testApiConnection,
-  smartApiFetch
+  smartApiFetch,
+  parseJsonSafe
 };

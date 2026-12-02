@@ -9,6 +9,7 @@ const PremiumPlan = require('./PremiumPlan');
 const Payment = require('./Payment');
 const Subscription = require('./Subscription');
 const SubscriptionAuditLog = require('./SubscriptionAuditLog');
+const Otp = require('./Otp');
 
 module.exports = {
   User,
@@ -21,5 +22,6 @@ module.exports = {
   PremiumPlan,
   Payment,
   Subscription,
-  SubscriptionAuditLog
+  SubscriptionAuditLog,
+  Otp
 };

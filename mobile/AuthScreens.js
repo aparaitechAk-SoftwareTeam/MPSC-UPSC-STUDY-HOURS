@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { smartApiFetch, getApiBase, setCustomApiBase, getCustomApiBase, testApiConnection } from "./api";
+import { smartApiFetch, parseJsonSafe, getApiBase, setCustomApiBase, getCustomApiBase, testApiConnection } from "./api";
 import {
   View,
   Text,
@@ -364,8 +364,10 @@ export default function AuthScreens({
           method,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to send verification OTP");
+      const data = await parseJsonSafe(res);
+      if (!res.ok || data.success === false || data.delivered === false) {
+        throw new Error(data.error || data.message || "Unable to send verification OTP");
+      }
 
       setTimerSeconds(30);
       setCanResend(false);
@@ -449,9 +451,9 @@ export default function AuthScreens({
           password,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || data.delivered === false) {
-        throw new Error(data.error || "Unable to send verification code");
+      const data = await parseJsonSafe(res);
+      if (!res.ok || data.success === false || data.delivered === false) {
+        throw new Error(data.error || data.message || "Unable to send verification code");
       }
 
       setTimerSeconds(data.cooldownSeconds || 30);
@@ -459,7 +461,7 @@ export default function AuthScreens({
       setOtp("");
       setNoticeMsg(
         data.message ||
-          `Verification code sent to ${trimmedEmail}. Please check your inbox and spam folder.`
+        `Verification code sent to ${trimmedEmail}. Please check your inbox and spam folder.`
       );
       setScreen("verify-otp");
     } catch (e) {
@@ -488,9 +490,9 @@ export default function AuthScreens({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: trimmedEmail }),
       });
-      const data = await res.json();
-      if (!res.ok || data.delivered === false) {
-        throw new Error(data.error || "Unable to resend verification code");
+      const data = await parseJsonSafe(res);
+      if (!res.ok || data.success === false || data.delivered === false) {
+        throw new Error(data.error || data.message || "Unable to resend verification code");
       }
       setTimerSeconds(data.cooldownSeconds || 30);
       setCanResend(false);
@@ -520,8 +522,8 @@ export default function AuthScreens({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: cleanEmail, code: cleaned, otp: cleaned }),
       });
-      const vData = await vRes.json();
-      if (!vRes.ok) throw new Error(vData.error || "Invalid verification code");
+      const vData = await parseJsonSafe(vRes);
+      if (!vRes.ok) throw new Error(vData.error || vData.message || "Invalid verification code");
 
       if (typeof onLogin === "function") {
         await onLogin({
@@ -580,8 +582,8 @@ export default function AuthScreens({
         body: JSON.stringify({ target, code: cleaned, otp: cleaned }),
         timeout: 10000,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Incorrect or expired reset code.");
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || data.message || "Incorrect or expired reset code.");
 
       setOtp(cleaned);
       setScreen("forgot-reset");
@@ -626,8 +628,8 @@ export default function AuthScreens({
         }),
         timeout: 10000,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Unable to update password.");
+      const data = await parseJsonSafe(res);
+      if (!res.ok) throw new Error(data.error || data.message || "Unable to update password.");
 
       setSuccessMsg("Password successfully reset! You can now sign in with your new credentials.");
       setScreen("forgot-success");
@@ -680,9 +682,9 @@ export default function AuthScreens({
         }),
         timeout: 10000
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        throw new Error(data.error || "Invalid credentials. Please verify your student email and password.");
+        throw new Error(data.error || data.message || "Invalid credentials. Please verify your student email and password.");
       }
       if (typeof onLogin === "function") {
         await onLogin({
@@ -723,9 +725,9 @@ export default function AuthScreens({
         }),
         timeout: 10000
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        throw new Error(data.error || "Invalid administrator credentials.");
+        throw new Error(data.error || data.message || "Invalid administrator credentials.");
       }
       if (data.user?.role !== "admin") {
         throw new Error("Access restricted: Administrator account required.");
