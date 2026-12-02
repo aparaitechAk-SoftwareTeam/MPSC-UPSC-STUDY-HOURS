@@ -5,7 +5,6 @@ const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
-const nodemailer = require('nodemailer');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 
@@ -244,57 +243,62 @@ function buildVerificationEmail(code, purposeLabel = 'Email Verification') {
     return { text, html };
 }
 
-// Configure Gmail SMTP Transport via Nodemailer
-function getGmailTransporter() {
-    const gmailUser = process.env.GMAIL_USER || process.env.SMTP_USER;
-    const gmailPass = process.env.GMAIL_APP_PASSWORD || process.env.SMTP_PASS;
-    if (!gmailUser || !gmailPass) return null;
-
-    const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const smtpPort = Number(process.env.SMTP_PORT) || 465;
-    const smtpSecure = process.env.SMTP_SECURE !== undefined
-        ? process.env.SMTP_SECURE === 'true'
-        : smtpPort === 465;
-
-    return {
-        gmailUser,
-        transporter: nodemailer.createTransport({
-            host: smtpHost,
-            port: smtpPort,
-            secure: smtpSecure,
-            auth: {
-                user: gmailUser,
-                pass: gmailPass,
-            }
-        })
-    };
+function parseEmailSender(rawFrom) {
+    const cleaned = String(rawFrom || '').trim().replace(/^["']|["']$/g, '');
+    if (!cleaned) return { name: 'Abhyas Tracker', email: '' };
+    const match = cleaned.match(/^(.*)<([^>]+)>$/);
+    if (match) {
+        return {
+            name: match[1].trim().replace(/^["']|["']$/g, '') || 'Abhyas Tracker',
+            email: match[2].trim()
+        };
+    }
+    return { name: 'Abhyas Tracker', email: cleaned };
 }
 
+// Send transactional OTP email via Brevo HTTPS REST API (port 443 - Render Free compatible)
 async function sendRealEmail(to, subject, html, text) {
-    const smtpConfig = getGmailTransporter();
-    if (!smtpConfig) {
-        console.warn(`[EMAIL DISPATCH - NOT CONFIGURED] GMAIL_USER or GMAIL_APP_PASSWORD missing. Could not send email to: ${to}`);
+    const brevoApiKey = String(process.env.BREVO_API_KEY || '').trim().replace(/^["']|["']$/g, '');
+    const sender = parseEmailSender(process.env.EMAIL_FROM);
+
+    if (!brevoApiKey || !sender.email) {
+        console.warn(`[EMAIL DISPATCH - NOT CONFIGURED] BREVO_API_KEY or EMAIL_FROM missing. Could not send email to: ${to}`);
         return {
             sent: false,
             notConfigured: true,
-            error: 'Email service (Gmail SMTP) is not configured on the server. Please set GMAIL_USER and GMAIL_APP_PASSWORD.'
+            error: 'Email service (Brevo) is not configured on the server. Please set BREVO_API_KEY and EMAIL_FROM.'
         };
     }
 
-    const fromAddress = process.env.GMAIL_FROM || process.env.SMTP_FROM || `"Abhyas Tracker" <${smtpConfig.gmailUser}>`;
+    const brevoUrl = String(process.env.BREVO_API_URL || '').trim() || 'https://api.brevo.com/v3/smtp/email';
+
     try {
-        const info = await smtpConfig.transporter.sendMail({
-            from: fromAddress,
-            to,
-            subject,
-            html,
-            text
+        const resp = await fetch(brevoUrl, {
+            method: 'POST',
+            headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                'api-key': brevoApiKey
+            },
+            body: JSON.stringify({
+                sender: { name: sender.name, email: sender.email },
+                to: [{ email: to }],
+                subject,
+                htmlContent: html,
+                textContent: text
+            })
         });
-        console.log(`[EMAIL DISPATCH - GMAIL SMTP SUCCESS] Sent to: ${to} | MsgId: ${info.messageId}`);
-        return { sent: true, provider: 'gmail-smtp', messageId: info.messageId };
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+            const errMsg = data?.message || data?.error || `Brevo API error (HTTP ${resp.status})`;
+            console.error(`[EMAIL DISPATCH - BREVO ERROR] Status: ${resp.status} | Configured: true | Recipient: ${to} | From: ${sender.email} | Error: ${errMsg}`);
+            return { sent: false, provider: 'brevo', providerStatus: resp.status, error: errMsg };
+        }
+        console.log(`[EMAIL DISPATCH - BREVO SUCCESS] Status: ${resp.status} | Recipient: ${to} | MessageId: ${data?.messageId || 'ok'}`);
+        return { sent: true, provider: 'brevo', messageId: data?.messageId };
     } catch (err) {
-        console.error(`[EMAIL DISPATCH - GMAIL SMTP ERROR] Failed to send to ${to}:`, err.message);
-        return { sent: false, provider: 'gmail-smtp', error: err.message };
+        console.error(`[EMAIL DISPATCH - BREVO ERROR] Recipient: ${to} | Error: ${err.message}`);
+        return { sent: false, provider: 'brevo', error: err.message };
     }
 }
 
@@ -486,8 +490,8 @@ app.post('/api/auth/send-otp', async (req, res) => {
             success: false,
             delivered: false,
             error: emailResult.notConfigured
-                ? 'Verification email could not be sent because Gmail SMTP is not configured on the server.'
-                : `Failed to deliver verification email to ${recipientEmail}. Please check your email address and try again.`
+                ? 'Verification email could not be sent because the email service (Brevo) is not configured on the server.'
+                : (emailResult.error || `Failed to deliver verification email to ${recipientEmail}. Please check your email address and try again.`)
         });
     }
 
@@ -702,7 +706,7 @@ app.post('/api/auth/register', async (req, res) => {
 });
 
 // -------------------------------------------------------------
-// Student Signup with Email OTP Verification (Hashed OTP + Gmail SMTP)
+// Student Signup with Email OTP Verification (Hashed OTP + Brevo HTTPS API)
 // -------------------------------------------------------------
 app.post('/api/auth/signup', async (req, res) => {
     try {
@@ -851,15 +855,15 @@ app.post('/api/auth/signup', async (req, res) => {
                         db.users = (db.users || []).filter(u => u.id !== targetUser.id);
                         writeJsonDb(db);
                     }
-                ).catch(() => {});
+                ).catch(() => { });
             }
             const statusCode = emailResult.notConfigured ? 503 : 502;
             return res.status(statusCode).json({
                 success: false,
                 delivered: false,
                 error: emailResult.notConfigured
-                    ? 'Verification email could not be sent because Gmail SMTP is not configured on the server.'
-                    : `Failed to deliver verification email to ${normalizedEmail}. Please check your email address and try again.`
+                    ? 'Verification email could not be sent because the email service (Brevo) is not configured on the server.'
+                    : (emailResult.error || `Failed to deliver verification email to ${normalizedEmail}. Please check your email address and try again.`)
             });
         }
 
@@ -1024,8 +1028,8 @@ app.post('/api/auth/resend-otp', async (req, res) => {
                 success: false,
                 delivered: false,
                 error: emailResult.notConfigured
-                    ? 'Verification email could not be sent because Gmail SMTP is not configured on the server.'
-                    : `Failed to deliver verification email to ${cleanEmail}. Please try again.`
+                    ? 'Verification email could not be sent because the email service (Brevo) is not configured on the server.'
+                    : (emailResult.error || `Failed to deliver verification email to ${cleanEmail}. Please try again.`)
             });
         }
 
