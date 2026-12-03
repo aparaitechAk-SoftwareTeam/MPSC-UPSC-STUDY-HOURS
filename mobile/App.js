@@ -19,7 +19,7 @@ import {
   Modal
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import Svg, { Circle } from 'react-native-svg';
+import Svg, { Circle, Defs, LinearGradient as SvgLinearGradient, Stop, Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
 import { translations, AVAILABLE_LANGUAGES, getTranslation, getSubjectName, getTopicName, getChapterName, getTaskTitle, getStatusLabel, getDailyQuote, getPaperName, DEFAULT_SYLLABUS_SUBJECTS } from './translations';
 import Timer from './Timer';
@@ -1146,6 +1146,7 @@ function MainApp() {
   const [appDialog, setAppDialog] = useState(null);
   const [activeOffer, setActiveOffer] = useState(null);
   const [offerPopupVisible, setOfferPopupVisible] = useState(false);
+  const [offerImageError, setOfferImageError] = useState(false);
   const [selectedOffer, setSelectedOffer] = useState(null);
 
   const checkActiveOffer = async (activeToken) => {
@@ -1153,6 +1154,7 @@ function MainApp() {
     try {
       const res = await req('/offers/active', 'GET', null, activeToken).catch(() => null);
       if (res && res.offer && res.offer.popupEnabled) {
+        setOfferImageError(false);
         setActiveOffer(res.offer);
         setOfferPopupVisible(true);
       }
@@ -6284,183 +6286,313 @@ function MainApp() {
             visible={Boolean(offerPopupVisible && activeOffer)}
             transparent
             animationType="fade"
+            statusBarTranslucent
             onRequestClose={() => setOfferPopupVisible(false)}
           >
-            <View
+            <SafeAreaView
               style={{
                 flex: 1,
-                backgroundColor: 'rgba(15, 23, 42, 0.75)',
+                backgroundColor: isDark ? 'rgba(5, 12, 9, 0.82)' : 'rgba(15, 23, 42, 0.72)',
                 justifyContent: 'center',
                 alignItems: 'center',
-                padding: 20
+                paddingHorizontal: 20,
+                paddingVertical: 24
               }}
             >
               <View
                 style={{
                   width: '100%',
-                  maxWidth: 400,
-                  maxHeight: '85%',
+                  maxWidth: 390,
+                  maxHeight: '86%',
                   backgroundColor: C.cardBg,
-                  borderRadius: 22,
+                  borderRadius: 24,
                   borderWidth: 1,
-                  borderColor: C.amber || C.line,
+                  borderColor: C.border,
                   overflow: 'hidden',
                   shadowColor: '#000',
-                  shadowOpacity: 0.25,
-                  shadowRadius: 16,
-                  elevation: 10
+                  shadowOffset: { width: 0, height: 10 },
+                  shadowOpacity: 0.28,
+                  shadowRadius: 20,
+                  elevation: 12
                 }}
               >
                 <ScrollView
                   showsVerticalScrollIndicator={false}
-                  contentContainerStyle={{ padding: 20 }}
+                  bounces={false}
+                  contentContainerStyle={{ flexGrow: 1 }}
                 >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 6,
-                        backgroundColor: C.amberSoft || '#fef3c7',
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: 999
-                      }}
-                    >
-                      <Ionicons name="sparkles" size={14} color={C.amber || '#d97706'} />
-                      <Text style={txt(11, true, C.amber || '#b45309')}>
-                        {activeOffer.offerBadge || 'PREMIUM OFFER'}
-                      </Text>
-                    </View>
-                    <TouchableOpacity
-                      onPress={() => setOfferPopupVisible(false)}
-                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                    >
-                      <Ionicons name="close" size={20} color={C.muted} />
-                    </TouchableOpacity>
-                  </View>
-
-                  {Boolean(activeOffer.offerImage) && (
-                    <Image
-                      source={{ uri: activeOffer.offerImage }}
-                      style={{
-                        width: '100%',
-                        height: 140,
-                        borderRadius: 14,
-                        marginBottom: 14,
-                        backgroundColor: C.soft
-                      }}
-                      resizeMode="cover"
-                    />
-                  )}
-
-                  {Boolean(activeOffer.courseName) && (
-                    <Text style={[txt(12, true, C.primary), { marginBottom: 4 }]}>
-                      {activeOffer.courseName}
-                    </Text>
-                  )}
-
-                  <Text style={[txt(20, true, C.ink), { marginBottom: 8 }]}>
-                    {activeOffer.offerTitle || activeOffer.title}
-                  </Text>
-
-                  <Text style={[txt(14, false, C.muted), { lineHeight: 20, marginBottom: 16 }]}>
-                    {activeOffer.offerDescription || activeOffer.message}
-                  </Text>
-
-                  {(activeOffer.offerPrice != null || activeOffer.originalPrice != null || Boolean(activeOffer.discount)) && (
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'baseline',
-                        flexWrap: 'wrap',
-                        gap: 10,
-                        backgroundColor: C.soft,
-                        borderRadius: 14,
-                        padding: 14,
-                        marginBottom: 14,
-                        borderWidth: 1,
-                        borderColor: C.line
-                      }}
-                    >
-                      {activeOffer.offerPrice != null && (
-                        <Text style={txt(24, true, C.ink)}>
-                          ₹{Number(activeOffer.offerPrice).toLocaleString('en-IN')}
-                        </Text>
-                      )}
-                      {activeOffer.originalPrice != null && (
-                        <Text
-                          style={[
-                            txt(15, false, C.muted),
-                            { textDecorationLine: 'line-through' }
-                          ]}
+                  {/* Hero Visual Section */}
+                  <View
+                    style={{
+                      width: '100%',
+                      height: 205,
+                      backgroundColor: isDark ? C.primaryLight : C.primaryDark,
+                      position: 'relative',
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      overflow: 'hidden'
+                    }}
+                  >
+                    {Boolean(activeOffer.offerImage) && !offerImageError ? (
+                      <>
+                        <Image
+                          source={{ uri: activeOffer.offerImage }}
+                          style={{ width: '100%', height: '100%' }}
+                          resizeMode="cover"
+                          onError={() => setOfferImageError(true)}
+                        />
+                        <Svg
+                          width="100%"
+                          height="100%"
+                          viewBox="0 0 100 100"
+                          preserveAspectRatio="none"
+                          style={StyleSheet.absoluteFillObject}
                         >
-                          ₹{Number(activeOffer.originalPrice).toLocaleString('en-IN')}
-                        </Text>
-                      )}
-                      {Boolean(activeOffer.discount) && (
+                          <Defs>
+                            <SvgLinearGradient id="offerHeroOverlay" x1="0" y1="0" x2="0" y2="1">
+                              <Stop offset="0%" stopColor="#000000" stopOpacity="0.48" />
+                              <Stop offset="45%" stopColor="#000000" stopOpacity="0.08" />
+                              <Stop offset="100%" stopColor="#000000" stopOpacity="0.58" />
+                            </SvgLinearGradient>
+                          </Defs>
+                          <Rect x="0" y="0" width="100" height="100" fill="url(#offerHeroOverlay)" />
+                        </Svg>
+                      </>
+                    ) : (
+                      <>
+                        <Svg
+                          width="100%"
+                          height="100%"
+                          viewBox="0 0 100 100"
+                          preserveAspectRatio="none"
+                          style={StyleSheet.absoluteFillObject}
+                        >
+                          <Defs>
+                            <SvgLinearGradient id="offerHeroFallback" x1="0" y1="0" x2="1" y2="1">
+                              <Stop offset="0%" stopColor={isDark ? '#064e3b' : C.primaryDark} />
+                              <Stop offset="55%" stopColor={isDark ? '#0f291e' : C.primary} />
+                              <Stop offset="100%" stopColor={isDark ? '#11221b' : C.mid} />
+                            </SvgLinearGradient>
+                          </Defs>
+                          <Rect x="0" y="0" width="100" height="100" fill="url(#offerHeroFallback)" />
+                          <Circle cx="86" cy="22" r="24" fill="#ffffff" fillOpacity="0.08" />
+                          <Circle cx="16" cy="84" r="28" fill="#ffffff" fillOpacity="0.07" />
+                        </Svg>
                         <View
                           style={{
-                            backgroundColor: C.greenSoft || '#ecfdf5',
-                            paddingHorizontal: 8,
-                            paddingVertical: 3,
-                            borderRadius: 8
+                            width: 78,
+                            height: 78,
+                            borderRadius: 24,
+                            backgroundColor: 'rgba(255, 255, 255, 0.16)',
+                            borderWidth: 1,
+                            borderColor: 'rgba(255, 255, 255, 0.28)',
+                            justifyContent: 'center',
+                            alignItems: 'center'
                           }}
                         >
-                          <Text style={txt(12, true, C.green || '#059669')}>
-                            {activeOffer.discount}
+                          <Ionicons name="gift-outline" size={38} color="#ffffff" />
+                        </View>
+                      </>
+                    )}
+
+                    {/* Top Overlay: Badge + Close */}
+                    <View
+                      style={{
+                        position: 'absolute',
+                        top: 14,
+                        left: 14,
+                        right: 14,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 5,
+                          backgroundColor: C.amberSoft || '#fef3c7',
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 999,
+                          maxWidth: '78%'
+                        }}
+                      >
+                        <Ionicons name="sparkles" size={13} color={C.amber || '#d97706'} />
+                        <Text
+                          numberOfLines={1}
+                          style={txt(11, true, isDark ? '#fbbf24' : '#b45309')}
+                        >
+                          {activeOffer.offerBadge || 'PREMIUM OFFER'}
+                        </Text>
+                      </View>
+
+                      <TouchableOpacity
+                        onPress={() => setOfferPopupVisible(false)}
+                        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                        accessibilityLabel="Close offer popup"
+                        style={{
+                          width: 34,
+                          height: 34,
+                          borderRadius: 17,
+                          backgroundColor: 'rgba(15, 23, 42, 0.55)',
+                          justifyContent: 'center',
+                          alignItems: 'center',
+                          borderWidth: 1,
+                          borderColor: 'rgba(255, 255, 255, 0.22)'
+                        }}
+                      >
+                        <Ionicons name="close" size={18} color="#ffffff" />
+                      </TouchableOpacity>
+                    </View>
+
+                    {/* Bottom-Left Overlay: Course / Plan Pill */}
+                    {Boolean(activeOffer.courseName) && (
+                      <View
+                        style={{
+                          position: 'absolute',
+                          bottom: 12,
+                          left: 14,
+                          right: 14,
+                          flexDirection: 'row'
+                        }}
+                      >
+                        <View
+                          style={{
+                            backgroundColor: 'rgba(15, 23, 42, 0.62)',
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 8,
+                            borderWidth: 1,
+                            borderColor: 'rgba(255, 255, 255, 0.18)'
+                          }}
+                        >
+                          <Text numberOfLines={1} style={txt(11, true, '#ffffff')}>
+                            {activeOffer.courseName}
                           </Text>
                         </View>
-                      )}
-                    </View>
-                  )}
+                      </View>
+                    )}
+                  </View>
 
-                  {Boolean(activeOffer.validUntil) && (
-                    <Text style={[txt(12, false, C.muted), { marginBottom: 16 }]}>
-                      Valid until: {activeOffer.validUntil}
+                  {/* Content Body */}
+                  <View style={{ padding: 20 }}>
+                    <Text style={[txt(21, true, C.ink), { lineHeight: 27, marginBottom: 8 }]}>
+                      {activeOffer.offerTitle || activeOffer.title}
                     </Text>
-                  )}
 
-                  <TouchableOpacity
-                    onPress={() => {
-                      const targetTab = activeOffer.ctaLink || 'Premium';
-                      setSelectedOffer(activeOffer || null);
-                      setOfferPopupVisible(false);
-                      setProfileOpen(false);
-                      setSettingsOpen(false);
-                      setRemindersOpen(false);
-                      setNotifOpen(false);
-                      handleTabChange(targetTab === 'Pro' || targetTab === 'Premium' ? 'Premium' : 'Premium', { preserveOffer: true });
-                    }}
-                    activeOpacity={0.85}
-                    style={{
-                      backgroundColor: C.primary || C.blue,
-                      borderRadius: 12,
-                      paddingVertical: 13,
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      marginBottom: 10
-                    }}
-                  >
-                    <Text style={txt(15, true, '#ffffff')}>
-                      {activeOffer.ctaText || 'Subscribe Now'}
+                    <Text style={[txt(14, false, C.muted), { lineHeight: 20, marginBottom: 16 }]}>
+                      {activeOffer.offerDescription || activeOffer.message}
                     </Text>
-                  </TouchableOpacity>
 
-                  <TouchableOpacity
-                    onPress={() => setOfferPopupVisible(false)}
-                    activeOpacity={0.75}
-                    style={{
-                      paddingVertical: 10,
-                      alignItems: 'center',
-                      justifyContent: 'center'
-                    }}
-                  >
-                    <Text style={txt(13, true, C.muted)}>Maybe Later</Text>
-                  </TouchableOpacity>
+                    {(activeOffer.offerPrice != null || activeOffer.originalPrice != null || Boolean(activeOffer.discount)) && (
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 10,
+                          backgroundColor: C.soft,
+                          borderRadius: 14,
+                          padding: 14,
+                          marginBottom: 14,
+                          borderWidth: 1,
+                          borderColor: C.line
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 10 }}>
+                          {activeOffer.offerPrice != null && (
+                            <Text style={txt(26, true, C.ink)}>
+                              ₹{Number(activeOffer.offerPrice).toLocaleString('en-IN')}
+                            </Text>
+                          )}
+                          {activeOffer.originalPrice != null && (
+                            <Text
+                              style={[
+                                txt(15, false, C.muted),
+                                { textDecorationLine: 'line-through' }
+                              ]}
+                            >
+                              ₹{Number(activeOffer.originalPrice).toLocaleString('en-IN')}
+                            </Text>
+                          )}
+                        </View>
+                        {Boolean(activeOffer.discount) && (
+                          <View
+                            style={{
+                              backgroundColor: C.greenSoft || '#ecfdf5',
+                              borderWidth: 1,
+                              borderColor: C.greenBorder || C.line,
+                              paddingHorizontal: 10,
+                              paddingVertical: 4,
+                              borderRadius: 8
+                            }}
+                          >
+                            <Text style={txt(12, true, C.green || '#059669')}>
+                              {activeOffer.discount}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                    )}
+
+                    {Boolean(activeOffer.validUntil) && (
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 16 }}>
+                        <Ionicons name="calendar-outline" size={14} color={C.muted} />
+                        <Text style={txt(12, false, C.muted)}>
+                          Valid until: {activeOffer.validUntil}
+                        </Text>
+                      </View>
+                    )}
+
+                    <TouchableOpacity
+                      onPress={() => {
+                        const targetTab = activeOffer.ctaLink || 'Premium';
+                        setSelectedOffer(activeOffer || null);
+                        setOfferPopupVisible(false);
+                        setProfileOpen(false);
+                        setSettingsOpen(false);
+                        setRemindersOpen(false);
+                        setNotifOpen(false);
+                        handleTabChange(targetTab === 'Pro' || targetTab === 'Premium' ? 'Premium' : 'Premium', { preserveOffer: true });
+                      }}
+                      activeOpacity={0.85}
+                      style={{
+                        backgroundColor: C.primary || C.blue,
+                        borderRadius: 14,
+                        paddingVertical: 14,
+                        paddingHorizontal: 16,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        marginBottom: 8
+                      }}
+                    >
+                      <Text style={txt(15, true, '#ffffff')}>
+                        {activeOffer.ctaText || 'Subscribe Now'}
+                      </Text>
+                      <Ionicons name="arrow-forward" size={17} color="#ffffff" />
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      onPress={() => setOfferPopupVisible(false)}
+                      activeOpacity={0.75}
+                      style={{
+                        paddingVertical: 10,
+                        alignItems: 'center',
+                        justifyContent: 'center'
+                      }}
+                    >
+                      <Text style={txt(13, true, C.muted)}>Maybe Later</Text>
+                    </TouchableOpacity>
+                  </View>
                 </ScrollView>
               </View>
-            </View>
+            </SafeAreaView>
           </Modal>
         )}
 
