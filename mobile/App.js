@@ -1144,6 +1144,22 @@ function MainApp() {
     }
   };
   const [appDialog, setAppDialog] = useState(null);
+  const [activeOffer, setActiveOffer] = useState(null);
+  const [offerPopupVisible, setOfferPopupVisible] = useState(false);
+  const [selectedOffer, setSelectedOffer] = useState(null);
+
+  const checkActiveOffer = async (activeToken) => {
+    if (!activeToken) return;
+    try {
+      const res = await req('/offers/active', 'GET', null, activeToken).catch(() => null);
+      if (res && res.offer && res.offer.popupEnabled) {
+        setActiveOffer(res.offer);
+        setOfferPopupVisible(true);
+      }
+    } catch {
+      // Never block login or app flow if offer fetch fails
+    }
+  };
 
   const showAppDialog = (cfg) => {
     setAppDialog(cfg);
@@ -1344,7 +1360,7 @@ function MainApp() {
     borderColor: C.border || C.line
   };
 
-  const handleTabChange = (nextTab) => {
+  const handleTabChange = (nextTab, options = {}) => {
     if (deepZenSessionActive && nextTab !== 'Timer') {
       Alert.alert(
         'Deep Zen Active',
@@ -1355,6 +1371,11 @@ function MainApp() {
     setProfileOpen(false);
     setNotifOpen(false);
     setRemindersOpen(false);
+    setActiveOffer(null);
+    setOfferPopupVisible(false);
+    if (!options?.preserveOffer) {
+      setSelectedOffer(null);
+    }
     setTab(nextTab);
   };
 
@@ -1569,6 +1590,7 @@ function MainApp() {
               setUser(me.user || { role: 'student', name: 'Demo Aspirant' });
             }
             await refresh(activeToken);
+            checkActiveOffer(activeToken).catch(() => {});
           } catch (authErr) {
             const isAuthFail = authErr.message && (authErr.message.includes('401') || authErr.message.includes('403') || authErr.message.toLowerCase().includes('authentication required'));
             if (isAuthFail) {
@@ -1864,6 +1886,7 @@ function MainApp() {
           } catch (syncErr) {
             console.warn('[Background post-login sync]', syncErr.message);
           }
+          checkActiveOffer(credentialsOrEmail.token).catch(() => {});
           return;
         }
         emailToUse = (credentialsOrEmail.email || '').trim();
@@ -1900,6 +1923,7 @@ function MainApp() {
       }
       await AsyncStorage.setItem('abhyasToken', d.token);
       await refresh(d.token);
+      checkActiveOffer(d.token).catch(() => {});
     } catch (e) {
       const isNetwork = e.message === 'Network request failed' || (e.message && e.message.toLowerCase().includes('failed to fetch')) || (e.name === 'AbortError');
       const msg = isNetwork
@@ -1929,6 +1953,8 @@ function MainApp() {
     setSettingsOpen(false);
     setNotifOpen(false);
     setRemindersOpen(false);
+    setActiveOffer(null);
+    setOfferPopupVisible(false);
   }
 
   function quickDemoFill(demoType = 'student') {
@@ -2249,6 +2275,8 @@ function MainApp() {
     setProfileOpen(false);
     setNotifOpen(false);
     setRemindersOpen(false);
+    setActiveOffer(null);
+    setOfferPopupVisible(false);
     setTab('Timer');
     startSession();
   };
@@ -2259,6 +2287,8 @@ function MainApp() {
     setProfileOpen(false);
     setNotifOpen(false);
     setRemindersOpen(false);
+    setActiveOffer(null);
+    setOfferPopupVisible(false);
     setTab('Timer');
     startSession();
   }
@@ -6040,6 +6070,11 @@ function MainApp() {
                 user={user}
                 onMarkRead={markNote}
                 onBack={() => setNotifOpen(false)}
+                onOpenOfferCta={(offer) => {
+                  setSelectedOffer(offer || null);
+                  setNotifOpen(false);
+                  handleTabChange('Premium', { preserveOffer: true });
+                }}
                 C={C}
                 lang={lang}
               />
@@ -6084,6 +6119,8 @@ function MainApp() {
                 lang={lang}
                 t={t}
                 req={req}
+                selectedOffer={selectedOffer}
+                onClearSelectedOffer={() => setSelectedOffer(null)}
                 onSelectTab={(targetTab) => handleTabChange(targetTab)}
                 onUpdateUser={(updated) => {
                   setUser((prev) => ({ ...prev, ...updated }));
@@ -6236,6 +6273,192 @@ function MainApp() {
                     <Text style={txt(13, true, '#ffffff')}>{appDialog.confirmText}</Text>
                   </TouchableOpacity>
                 </View>
+              </View>
+            </View>
+          </Modal>
+        )}
+
+        {/* Premium Offer Popup Modal (Shown after login when an active popup-enabled offer exists) */}
+        {Boolean(offerPopupVisible && activeOffer) && (
+          <Modal
+            visible={Boolean(offerPopupVisible && activeOffer)}
+            transparent
+            animationType="fade"
+            onRequestClose={() => setOfferPopupVisible(false)}
+          >
+            <View
+              style={{
+                flex: 1,
+                backgroundColor: 'rgba(15, 23, 42, 0.75)',
+                justifyContent: 'center',
+                alignItems: 'center',
+                padding: 20
+              }}
+            >
+              <View
+                style={{
+                  width: '100%',
+                  maxWidth: 400,
+                  maxHeight: '85%',
+                  backgroundColor: C.cardBg,
+                  borderRadius: 22,
+                  borderWidth: 1,
+                  borderColor: C.amber || C.line,
+                  overflow: 'hidden',
+                  shadowColor: '#000',
+                  shadowOpacity: 0.25,
+                  shadowRadius: 16,
+                  elevation: 10
+                }}
+              >
+                <ScrollView
+                  showsVerticalScrollIndicator={false}
+                  contentContainerStyle={{ padding: 20 }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        backgroundColor: C.amberSoft || '#fef3c7',
+                        paddingHorizontal: 10,
+                        paddingVertical: 5,
+                        borderRadius: 999
+                      }}
+                    >
+                      <Ionicons name="sparkles" size={14} color={C.amber || '#d97706'} />
+                      <Text style={txt(11, true, C.amber || '#b45309')}>
+                        {activeOffer.offerBadge || 'PREMIUM OFFER'}
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      onPress={() => setOfferPopupVisible(false)}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    >
+                      <Ionicons name="close" size={20} color={C.muted} />
+                    </TouchableOpacity>
+                  </View>
+
+                  {Boolean(activeOffer.offerImage) && (
+                    <Image
+                      source={{ uri: activeOffer.offerImage }}
+                      style={{
+                        width: '100%',
+                        height: 140,
+                        borderRadius: 14,
+                        marginBottom: 14,
+                        backgroundColor: C.soft
+                      }}
+                      resizeMode="cover"
+                    />
+                  )}
+
+                  {Boolean(activeOffer.courseName) && (
+                    <Text style={[txt(12, true, C.primary), { marginBottom: 4 }]}>
+                      {activeOffer.courseName}
+                    </Text>
+                  )}
+
+                  <Text style={[txt(20, true, C.ink), { marginBottom: 8 }]}>
+                    {activeOffer.offerTitle || activeOffer.title}
+                  </Text>
+
+                  <Text style={[txt(14, false, C.muted), { lineHeight: 20, marginBottom: 16 }]}>
+                    {activeOffer.offerDescription || activeOffer.message}
+                  </Text>
+
+                  {(activeOffer.offerPrice != null || activeOffer.originalPrice != null || Boolean(activeOffer.discount)) && (
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'baseline',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                        backgroundColor: C.soft,
+                        borderRadius: 14,
+                        padding: 14,
+                        marginBottom: 14,
+                        borderWidth: 1,
+                        borderColor: C.line
+                      }}
+                    >
+                      {activeOffer.offerPrice != null && (
+                        <Text style={txt(24, true, C.ink)}>
+                          ₹{Number(activeOffer.offerPrice).toLocaleString('en-IN')}
+                        </Text>
+                      )}
+                      {activeOffer.originalPrice != null && (
+                        <Text
+                          style={[
+                            txt(15, false, C.muted),
+                            { textDecorationLine: 'line-through' }
+                          ]}
+                        >
+                          ₹{Number(activeOffer.originalPrice).toLocaleString('en-IN')}
+                        </Text>
+                      )}
+                      {Boolean(activeOffer.discount) && (
+                        <View
+                          style={{
+                            backgroundColor: C.greenSoft || '#ecfdf5',
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 8
+                          }}
+                        >
+                          <Text style={txt(12, true, C.green || '#059669')}>
+                            {activeOffer.discount}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+                  )}
+
+                  {Boolean(activeOffer.validUntil) && (
+                    <Text style={[txt(12, false, C.muted), { marginBottom: 16 }]}>
+                      Valid until: {activeOffer.validUntil}
+                    </Text>
+                  )}
+
+                  <TouchableOpacity
+                    onPress={() => {
+                      const targetTab = activeOffer.ctaLink || 'Premium';
+                      setSelectedOffer(activeOffer || null);
+                      setOfferPopupVisible(false);
+                      setProfileOpen(false);
+                      setSettingsOpen(false);
+                      setRemindersOpen(false);
+                      setNotifOpen(false);
+                      handleTabChange(targetTab === 'Pro' || targetTab === 'Premium' ? 'Premium' : 'Premium', { preserveOffer: true });
+                    }}
+                    activeOpacity={0.85}
+                    style={{
+                      backgroundColor: C.primary || C.blue,
+                      borderRadius: 12,
+                      paddingVertical: 13,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      marginBottom: 10
+                    }}
+                  >
+                    <Text style={txt(15, true, '#ffffff')}>
+                      {activeOffer.ctaText || 'Subscribe Now'}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={() => setOfferPopupVisible(false)}
+                    activeOpacity={0.75}
+                    style={{
+                      paddingVertical: 10,
+                      alignItems: 'center',
+                      justifyContent: 'center'
+                    }}
+                  >
+                    <Text style={txt(13, true, C.muted)}>Maybe Later</Text>
+                  </TouchableOpacity>
+                </ScrollView>
               </View>
             </View>
           </Modal>

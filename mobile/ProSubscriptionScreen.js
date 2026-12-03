@@ -292,6 +292,8 @@ export default function ProSubscriptionScreen({
   lang = 'mr',
   t: customT,
   req: customReq,
+  selectedOffer = null,
+  onClearSelectedOffer,
   onSelectTab,
   onUpdateUser,
   onRefresh
@@ -587,16 +589,26 @@ export default function ProSubscriptionScreen({
     }
   }, [user]);
 
+  // Validate selectedOffer (must be an active offer within validFrom..validUntil with positive offerPrice)
+  const validSelectedOffer = useMemo(() => {
+    if (!selectedOffer) return null;
+    if (selectedOffer.announcementType && selectedOffer.announcementType !== 'offer') return null;
+    if (selectedOffer.isActive === false) return null;
+    const price = selectedOffer.offerPrice != null ? Number(selectedOffer.offerPrice) : null;
+    if (price == null || Number.isNaN(price) || price <= 0) return null;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    if (selectedOffer.validFrom && String(selectedOffer.validFrom).slice(0, 10) > todayStr) return null;
+    if (selectedOffer.validUntil && String(selectedOffer.validUntil).slice(0, 10) < todayStr) return null;
+    return selectedOffer;
+  }, [selectedOffer]);
+
   // Dynamic Normalized Plans from MongoDB Atlas
   const normalizedPlansList = useMemo(() => {
     return (plansList || []).map((p) => normalizePlan(p, lang)).filter(Boolean);
   }, [plansList, lang]);
 
-  const displayPlans = useMemo(() => {
-    // Only display active plans
+  const baseActivePlans = useMemo(() => {
     const activePlans = normalizedPlansList.filter((p) => p.isActive !== false);
-
-    // Desired core catalogue order: Basic -> Standard -> Premium, followed by all other active plans
     const priority = ['plan_basic', 'plan_standard', 'plan_premium'];
     const core = [];
     for (const pid of priority) {
@@ -604,10 +616,61 @@ export default function ProSubscriptionScreen({
       if (match) core.push(match);
     }
     const additional = activePlans.filter((p) => !priority.includes(p.id));
-
-    // Ensure all active plans are returned, each exactly once
     return [...core, ...additional];
   }, [normalizedPlansList]);
+
+  const matchedOfferPlanId = useMemo(() => {
+    if (!validSelectedOffer || baseActivePlans.length === 0) return null;
+    if (validSelectedOffer.planId) {
+      const exactById = baseActivePlans.find((p) => p.id === validSelectedOffer.planId);
+      if (exactById) return exactById.id;
+    }
+    const haystack = `${validSelectedOffer.courseName || ''} ${validSelectedOffer.offerTitle || ''} ${validSelectedOffer.title || ''}`.toLowerCase();
+    const byName = baseActivePlans.find(
+      (p) =>
+        (p.name && haystack.includes(p.name.toLowerCase())) ||
+        (p.title && haystack.includes(p.title.toLowerCase()))
+    );
+    if (byName) return byName.id;
+    if (haystack.includes('basic') || haystack.includes('monthly') || haystack.includes('starter')) {
+      const basic = baseActivePlans.find((p) => p.id === 'plan_basic' || p.categoryRaw === 'basic');
+      if (basic) return basic.id;
+    }
+    if (haystack.includes('standard') || haystack.includes('6-month') || haystack.includes('6 month') || haystack.includes('sprint')) {
+      const std = baseActivePlans.find((p) => p.id === 'plan_standard' || p.categoryRaw === 'standard');
+      if (std) return std.id;
+    }
+    const prem = baseActivePlans.find((p) => p.id === 'plan_premium' || p.categoryRaw === 'premium');
+    return (prem || baseActivePlans[0]).id;
+  }, [validSelectedOffer, baseActivePlans]);
+
+  useEffect(() => {
+    if (matchedOfferPlanId) {
+      setSelectedPlanId(matchedOfferPlanId);
+    }
+  }, [matchedOfferPlanId]);
+
+  const displayPlans = useMemo(() => {
+    if (!validSelectedOffer || !matchedOfferPlanId) return baseActivePlans;
+    const offerPriceRupees = Math.round(Number(validSelectedOffer.offerPrice));
+    return baseActivePlans.map((plan) => {
+      if (plan.id !== matchedOfferPlanId) return plan;
+      const originalPriceRupees =
+        validSelectedOffer.originalPrice != null && Number(validSelectedOffer.originalPrice) > 0
+          ? Math.round(Number(validSelectedOffer.originalPrice))
+          : plan.price;
+      return {
+        ...plan,
+        price: offerPriceRupees,
+        amount: offerPriceRupees * 100,
+        priceLabel: `₹${offerPriceRupees.toLocaleString('en-IN')}`,
+        originalPrice: originalPriceRupees,
+        originalPriceLabel: `₹${originalPriceRupees.toLocaleString('en-IN')}`,
+        offerApplied: validSelectedOffer,
+        offerDiscountLabel: validSelectedOffer.discount || ''
+      };
+    });
+  }, [baseActivePlans, validSelectedOffer, matchedOfferPlanId]);
 
   const selectedPlan = useMemo(() => {
     if (displayPlans.length === 0) return null;
@@ -649,7 +712,8 @@ export default function ProSubscriptionScreen({
       let orderData = null;
       try {
         orderData = await apiCall('/premium/create-order', 'POST', {
-          planId: selectedPlan.id
+          planId: selectedPlan.id,
+          ...(selectedPlan.offerApplied?.id ? { offerId: selectedPlan.offerApplied.id } : {})
         });
       } catch (orderErr) {
         console.warn('API create order notice, using fallback simulation:', orderErr?.message);
@@ -1071,7 +1135,21 @@ export default function ProSubscriptionScreen({
               {plan.title || plan.name}
             </Text>
 
-            <Text style={styles.refCardPriceTextFeatured}>{plan.priceLabel}</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>
+              <Text style={styles.refCardPriceTextFeatured}>{plan.priceLabel}</Text>
+              {Boolean(plan.offerApplied && plan.originalPriceLabel) && (
+                <Text style={{ fontSize: 15, color: '#9CA3AF', textDecorationLine: 'line-through', fontWeight: '700' }}>
+                  {plan.originalPriceLabel}
+                </Text>
+              )}
+              {Boolean(plan.offerApplied && plan.offerDiscountLabel) && (
+                <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#047857' }}>
+                    {plan.offerDiscountLabel}
+                  </Text>
+                </View>
+              )}
+            </View>
             <Text style={styles.refCardDurationTextGold}>
               {plan.durationSubtext}
             </Text>
@@ -1149,7 +1227,21 @@ export default function ProSubscriptionScreen({
               {plan.title || plan.name}
             </Text>
 
-            <Text style={styles.refCardPriceText}>{plan.priceLabel}</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>
+              <Text style={styles.refCardPriceText}>{plan.priceLabel}</Text>
+              {Boolean(plan.offerApplied && plan.originalPriceLabel) && (
+                <Text style={{ fontSize: 14, color: '#9CA3AF', textDecorationLine: 'line-through', fontWeight: '700' }}>
+                  {plan.originalPriceLabel}
+                </Text>
+              )}
+              {Boolean(plan.offerApplied && plan.offerDiscountLabel) && (
+                <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 }}>
+                  <Text style={{ fontSize: 10, fontWeight: '800', color: '#047857' }}>
+                    {plan.offerDiscountLabel}
+                  </Text>
+                </View>
+              )}
+            </View>
             <Text style={styles.refCardDurationText}>
               {plan.durationSubtext}
             </Text>
@@ -1227,7 +1319,21 @@ export default function ProSubscriptionScreen({
             {plan.title || plan.name}
           </Text>
 
-          <Text style={styles.refCardPriceText}>{plan.priceLabel}</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 8 }}>
+            <Text style={styles.refCardPriceText}>{plan.priceLabel}</Text>
+            {Boolean(plan.offerApplied && plan.originalPriceLabel) && (
+              <Text style={{ fontSize: 14, color: '#9CA3AF', textDecorationLine: 'line-through', fontWeight: '700' }}>
+                {plan.originalPriceLabel}
+              </Text>
+            )}
+            {Boolean(plan.offerApplied && plan.offerDiscountLabel) && (
+              <View style={{ backgroundColor: '#DCFCE7', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 }}>
+                <Text style={{ fontSize: 10, fontWeight: '800', color: '#047857' }}>
+                  {plan.offerDiscountLabel}
+                </Text>
+              </View>
+            )}
+          </View>
           <Text style={styles.refCardDurationText}>
             {plan.durationSubtext}
           </Text>
@@ -1779,18 +1885,72 @@ export default function ProSubscriptionScreen({
                 {lang === 'mr' ? 'सध्या कोणतेही सक्रिय प्लॅन्स उपलब्ध नाहीत' : 'No active subscription plans available'}
               </Text>
             </View>
-          ) : isWide ? (
-            <View style={styles.refCardsRowWide}>
-              {displayPlans.map((plan) => renderPlanCard(plan, true))}
-            </View>
           ) : (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.refCardsRowMobile}
-            >
-              {displayPlans.map((plan) => renderPlanCard(plan, false))}
-            </ScrollView>
+            <>
+              {Boolean(validSelectedOffer && selectedPlan?.offerApplied) && (
+                <View
+                  style={{
+                    backgroundColor: isDark ? '#1B2D24' : '#FEF3C7',
+                    borderWidth: 1,
+                    borderColor: colors.gold,
+                    borderRadius: 12,
+                    padding: 13,
+                    marginBottom: 14
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                      <Ionicons name="pricetag" size={15} color={isDark ? '#FBBF24' : '#B45309'} />
+                      <Text style={{ fontSize: 11, fontWeight: '800', color: isDark ? '#FBBF24' : '#B45309' }}>
+                        {validSelectedOffer.offerBadge || 'OFFER APPLIED'}
+                      </Text>
+                    </View>
+                    {Boolean(onClearSelectedOffer) && (
+                      <TouchableOpacity onPress={onClearSelectedOffer} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+                        <Text style={{ fontSize: 11, fontWeight: '700', color: colors.muted }}>
+                          {lang === 'mr' ? 'काढा' : 'Remove'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                  <Text style={{ fontSize: 14, fontWeight: '800', color: colors.text, marginTop: 4 }}>
+                    {validSelectedOffer.offerTitle || validSelectedOffer.title}
+                  </Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+                    <Text style={{ fontSize: 12, color: colors.muted }}>
+                      {lang === 'mr' ? 'मूळ किंमत:' : 'Original Price:'}{' '}
+                      <Text style={{ textDecorationLine: 'line-through', fontWeight: '700' }}>
+                        {selectedPlan.originalPriceLabel}
+                      </Text>
+                    </Text>
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: colors.green }}>
+                      {lang === 'mr' ? 'ऑफर किंमत:' : 'Offer Price:'} {selectedPlan.priceLabel}
+                    </Text>
+                    {Boolean(selectedPlan.offerDiscountLabel) && (
+                      <View style={{ backgroundColor: isDark ? '#064E3B' : '#DCFCE7', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 }}>
+                        <Text style={{ fontSize: 10, fontWeight: '800', color: isDark ? '#6EE7B7' : '#047857' }}>
+                          {selectedPlan.offerDiscountLabel}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                </View>
+              )}
+
+              {isWide ? (
+                <View style={styles.refCardsRowWide}>
+                  {displayPlans.map((plan) => renderPlanCard(plan, true))}
+                </View>
+              ) : (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.refCardsRowMobile}
+                >
+                  {displayPlans.map((plan) => renderPlanCard(plan, false))}
+                </ScrollView>
+              )}
+            </>
           )}
 
           {/* Reassurance Free Guarantee Banner (Full Width) */}
@@ -2134,6 +2294,29 @@ export default function ProSubscriptionScreen({
                     {selectedPlan?.periodDesc || ''}
                   </Text>
                 </View>
+
+                {Boolean(selectedPlan?.offerApplied) && (
+                  <>
+                    <View style={styles.summaryRow}>
+                      <Text style={[styles.summaryLabel, { color: colors.muted }]}>
+                        {lang === 'mr' ? 'लागू ऑफर' : 'Offer Applied'}
+                      </Text>
+                      <Text style={[styles.summaryValue, { color: colors.green, fontWeight: '700' }]}>
+                        {selectedPlan.offerApplied.offerTitle || selectedPlan.offerApplied.title}
+                      </Text>
+                    </View>
+                    {Boolean(selectedPlan.originalPriceLabel) && (
+                      <View style={styles.summaryRow}>
+                        <Text style={[styles.summaryLabel, { color: colors.muted }]}>
+                          {lang === 'mr' ? 'मूळ किंमत' : 'Original Price'}
+                        </Text>
+                        <Text style={[styles.summaryValue, { color: colors.muted, textDecorationLine: 'line-through' }]}>
+                          {selectedPlan.originalPriceLabel}
+                        </Text>
+                      </View>
+                    )}
+                  </>
+                )}
 
                 <View style={[styles.summaryDivider, { backgroundColor: colors.border }]} />
 

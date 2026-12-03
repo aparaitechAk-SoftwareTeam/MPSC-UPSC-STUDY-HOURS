@@ -202,7 +202,7 @@ router.post('/premium/create-order', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
-    const { planId } = req.body || {};
+    const { planId, offerId } = req.body || {};
     if (!planId) {
       return res.status(400).json({ error: 'planId is required' });
     }
@@ -219,7 +219,8 @@ router.post('/premium/create-order', async (req, res) => {
         name: user.name,
         email: user.email
       },
-      planId
+      planId,
+      offerId
     });
 
     return res.json({

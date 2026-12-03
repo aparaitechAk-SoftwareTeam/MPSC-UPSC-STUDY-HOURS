@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const mockProvider = require('./mockPaymentProvider');
 const razorpayProvider = require('./razorpayProvider');
-const { PremiumPlan, Payment, Subscription, SubscriptionAuditLog, User } = require('../../models');
+const { PremiumPlan, Payment, Subscription, SubscriptionAuditLog, User, Notification } = require('../../models');
 
 class PaymentService {
   getProvider() {
@@ -30,10 +30,46 @@ class PaymentService {
   }
 
   /**
-   * Create a new payment order
-   * Validates amount server-side from the plan record.
+   * Validate an offer document and return discounted amount in paise if applicable
    */
-  async createOrder({ user, planId }) {
+  async resolveOfferForOrder(offerId, plan) {
+    if (!offerId) return null;
+    const offer = await Notification.findOne({ id: String(offerId), announcementType: 'offer' });
+    if (!offer) {
+      throw new Error('Selected offer was not found');
+    }
+    if (offer.isActive === false) {
+      throw new Error('This offer is no longer active');
+    }
+    const todayStr = new Date().toISOString().slice(0, 10);
+    if (offer.validFrom && String(offer.validFrom).slice(0, 10) > todayStr) {
+      throw new Error('This offer is not yet active');
+    }
+    if (offer.validUntil && String(offer.validUntil).slice(0, 10) < todayStr) {
+      throw new Error('This offer has expired');
+    }
+    if (offer.planId && String(offer.planId).trim() && String(offer.planId).trim() !== plan.id) {
+      throw new Error('This offer is not valid for the selected plan');
+    }
+    const offerPriceInr = offer.offerPrice != null ? Number(offer.offerPrice) : null;
+    if (offerPriceInr == null || Number.isNaN(offerPriceInr) || offerPriceInr <= 0) {
+      return null;
+    }
+    return {
+      offer,
+      amountPaise: Math.round(offerPriceInr * 100),
+      originalAmountPaise:
+        offer.originalPrice != null && Number(offer.originalPrice) > 0
+          ? Math.round(Number(offer.originalPrice) * 100)
+          : plan.amount
+    };
+  }
+
+  /**
+   * Create a new payment order
+   * Validates amount server-side from the plan record (and active offer if provided).
+   */
+  async createOrder({ user, planId, offerId }) {
     if (!user || !user.id) {
       throw new Error('User authentication required to initiate payment');
     }
@@ -47,11 +83,14 @@ class PaymentService {
       throw new Error(`Plan "${plan.name}" is currently inactive`);
     }
 
+    const offerResolution = offerId ? await this.resolveOfferForOrder(offerId, plan) : null;
+    const finalAmountPaise = offerResolution ? offerResolution.amountPaise : plan.amount;
+
     const provider = this.getProvider();
     const orderData = await provider.createOrder({
       plan,
       user,
-      amount: plan.amount, // Server-enforced price in paise
+      amount: finalAmountPaise, // Server-enforced price in paise
       currency: plan.currency || 'INR'
     });
 
@@ -66,13 +105,21 @@ class PaymentService {
       planId: plan.id,
       planName: plan.name,
       orderId: orderData.orderId,
-      amount: plan.amount,
+      amount: finalAmountPaise,
       currency: plan.currency || 'INR',
       status: 'created',
       provider: provider.name,
       metadata: {
         durationDays: plan.durationDays,
-        category: plan.category
+        category: plan.category,
+        ...(offerResolution
+          ? {
+              offerId: offerResolution.offer.id,
+              offerTitle: offerResolution.offer.offerTitle || offerResolution.offer.title,
+              originalAmount: offerResolution.originalAmountPaise,
+              appliedOfferPrice: offerResolution.offer.offerPrice
+            }
+          : {})
       }
     });
 
@@ -80,15 +127,17 @@ class PaymentService {
 
     return {
       orderId: orderData.orderId,
-      amount: plan.amount,
+      amount: finalAmountPaise,
       currency: plan.currency || 'INR',
       keyId: orderData.keyId,
       provider: provider.name,
+      offerId: offerResolution ? offerResolution.offer.id : null,
       plan: {
         id: plan.id,
         name: plan.name,
         durationDays: plan.durationDays,
-        amount: plan.amount,
+        amount: finalAmountPaise,
+        originalAmount: offerResolution ? offerResolution.originalAmountPaise : plan.amount,
         currency: plan.currency || 'INR'
       }
     };

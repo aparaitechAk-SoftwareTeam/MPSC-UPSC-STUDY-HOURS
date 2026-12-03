@@ -27,6 +27,80 @@ const notificationSchema = new mongoose.Schema(
       type: [String],
       default: []
     },
+    announcementType: {
+      type: String,
+      enum: ['announcement', 'offer'],
+      default: 'announcement'
+    },
+    offerTitle: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    offerDescription: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    offerBadge: {
+      type: String,
+      trim: true,
+      default: 'PREMIUM OFFER'
+    },
+    offerImage: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    originalPrice: {
+      type: Number,
+      default: null
+    },
+    offerPrice: {
+      type: Number,
+      default: null
+    },
+    discount: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    courseName: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    planId: {
+      type: String,
+      trim: true,
+      default: ''
+    },
+    validFrom: {
+      type: String,
+      default: ''
+    },
+    validUntil: {
+      type: String,
+      default: ''
+    },
+    ctaText: {
+      type: String,
+      trim: true,
+      default: 'Subscribe Now'
+    },
+    ctaLink: {
+      type: String,
+      trim: true,
+      default: 'Premium'
+    },
+    popupEnabled: {
+      type: Boolean,
+      default: false
+    },
+    isActive: {
+      type: Boolean,
+      default: true
+    },
     createdAt: {
       type: String,
       required: true

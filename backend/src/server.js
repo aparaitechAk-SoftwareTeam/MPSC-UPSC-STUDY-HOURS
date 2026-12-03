@@ -1564,6 +1564,12 @@ app.post('/api/sessions', auth(), async (req, res) => {
 // -------------------------------------------------------------
 // Notifications Routes
 // -------------------------------------------------------------
+function isOfferWithinValidity(item, todayStr) {
+    if (item.validFrom && String(item.validFrom).slice(0, 10) > todayStr) return false;
+    if (item.validUntil && String(item.validUntil).slice(0, 10) < todayStr) return false;
+    return true;
+}
+
 app.get('/api/notifications', auth(), async (req, res) => {
     try {
         const notifs = await withDb(
@@ -1572,9 +1578,64 @@ app.get('/api/notifications', auth(), async (req, res) => {
                 .filter(n => n.userId === 'all' || n.userId === req.user.id)
                 .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
         );
-        res.json(notifs);
+        if (req.user.role === 'admin') {
+            return res.json(notifs);
+        }
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const visible = (notifs || []).filter(n => {
+            if (n.isActive === false) return false;
+            return isOfferWithinValidity(n, todayStr);
+        });
+        res.json(visible);
     } catch (err) {
         res.status(500).json({ error: 'Failed to fetch notifications' });
+    }
+});
+
+// GET /api/offers/active — Student endpoint to fetch the currently active popup-enabled Premium Offer
+app.get('/api/offers/active', auth(), async (req, res) => {
+    try {
+        const allItems = await withDb(
+            async () => (await Notification.find({ userId: 'all', announcementType: 'offer' }).sort({ createdAt: -1 }).lean()).map(cleanDoc),
+            () => (readJsonDb().notifications || [])
+                .filter(n => n.userId === 'all' && n.announcementType === 'offer')
+                .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+        );
+
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const activeOffer = (allItems || []).find(item => {
+            if (item.isActive === false) return false;
+            if (!item.popupEnabled) return false;
+            return isOfferWithinValidity(item, todayStr);
+        });
+
+        if (!activeOffer) {
+            return res.json({ offer: null });
+        }
+
+        res.json({
+            offer: {
+                id: activeOffer.id,
+                title: activeOffer.title,
+                message: activeOffer.message,
+                offerTitle: activeOffer.offerTitle || activeOffer.title,
+                offerDescription: activeOffer.offerDescription || activeOffer.message,
+                offerBadge: activeOffer.offerBadge || 'PREMIUM OFFER',
+                offerImage: activeOffer.offerImage || '',
+                originalPrice: activeOffer.originalPrice ?? null,
+                offerPrice: activeOffer.offerPrice ?? null,
+                discount: activeOffer.discount || '',
+                courseName: activeOffer.courseName || '',
+                planId: activeOffer.planId || '',
+                validFrom: activeOffer.validFrom || '',
+                validUntil: activeOffer.validUntil || '',
+                ctaText: activeOffer.ctaText || 'Subscribe Now',
+                ctaLink: activeOffer.ctaLink || 'Premium',
+                popupEnabled: Boolean(activeOffer.popupEnabled)
+            }
+        });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch active offer' });
     }
 });
 
@@ -2224,15 +2285,37 @@ app.patch('/api/admin/tickets/:id', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/notifications', auth('admin'), async (req, res) => {
     try {
-        if (!req.body.title || !req.body.message) {
-            return res.status(400).json({ error: 'Title and message required' });
+        const body = req.body || {};
+        const announcementType = body.announcementType === 'offer' ? 'offer' : 'announcement';
+        const resolvedTitle = String(body.title || body.offerTitle || '').trim();
+        const resolvedMessage = String(body.message || body.offerDescription || '').trim();
+
+        if (!resolvedTitle || !resolvedMessage) {
+            return res.status(400).json({ error: 'Title and message/description are required' });
         }
+
         const x = {
             id: Date.now().toString(),
             userId: 'all',
-            title: req.body.title,
-            message: req.body.message,
+            title: resolvedTitle,
+            message: resolvedMessage,
             readBy: [],
+            announcementType,
+            offerTitle: announcementType === 'offer' ? String(body.offerTitle || resolvedTitle).trim() : '',
+            offerDescription: announcementType === 'offer' ? String(body.offerDescription || resolvedMessage).trim() : '',
+            offerBadge: announcementType === 'offer' ? String(body.offerBadge || 'PREMIUM OFFER').trim() : '',
+            offerImage: announcementType === 'offer' ? String(body.offerImage || '').trim() : '',
+            originalPrice: body.originalPrice !== undefined && body.originalPrice !== '' && body.originalPrice !== null ? Number(body.originalPrice) : null,
+            offerPrice: body.offerPrice !== undefined && body.offerPrice !== '' && body.offerPrice !== null ? Number(body.offerPrice) : null,
+            discount: announcementType === 'offer' ? String(body.discount || '').trim() : '',
+            courseName: announcementType === 'offer' ? String(body.courseName || '').trim() : '',
+            planId: announcementType === 'offer' ? String(body.planId || '').trim() : '',
+            validFrom: String(body.validFrom || '').trim(),
+            validUntil: String(body.validUntil || '').trim(),
+            ctaText: announcementType === 'offer' ? String(body.ctaText || 'Subscribe Now').trim() : '',
+            ctaLink: announcementType === 'offer' ? String(body.ctaLink || 'Premium').trim() : '',
+            popupEnabled: announcementType === 'offer' ? Boolean(body.popupEnabled) : false,
+            isActive: body.isActive !== undefined ? Boolean(body.isActive) : true,
             createdAt: new Date().toISOString()
         };
         const created = await withDb(
@@ -2255,6 +2338,90 @@ app.post('/api/admin/notifications', auth('admin'), async (req, res) => {
         res.status(201).json(created);
     } catch (err) {
         res.status(500).json({ error: 'Failed to create notification' });
+    }
+});
+
+app.patch('/api/admin/notifications/:id', auth('admin'), async (req, res) => {
+    try {
+        const body = req.body || {};
+        const updates = {};
+        if (body.title !== undefined) updates.title = String(body.title).trim();
+        if (body.message !== undefined) updates.message = String(body.message).trim();
+        if (body.announcementType !== undefined) updates.announcementType = body.announcementType === 'offer' ? 'offer' : 'announcement';
+        if (body.offerTitle !== undefined) updates.offerTitle = String(body.offerTitle).trim();
+        if (body.offerDescription !== undefined) updates.offerDescription = String(body.offerDescription).trim();
+        if (body.offerBadge !== undefined) updates.offerBadge = String(body.offerBadge).trim();
+        if (body.offerImage !== undefined) updates.offerImage = String(body.offerImage).trim();
+        if (body.originalPrice !== undefined) updates.originalPrice = body.originalPrice !== '' && body.originalPrice !== null ? Number(body.originalPrice) : null;
+        if (body.offerPrice !== undefined) updates.offerPrice = body.offerPrice !== '' && body.offerPrice !== null ? Number(body.offerPrice) : null;
+        if (body.discount !== undefined) updates.discount = String(body.discount).trim();
+        if (body.courseName !== undefined) updates.courseName = String(body.courseName).trim();
+        if (body.planId !== undefined) updates.planId = String(body.planId).trim();
+        if (body.validFrom !== undefined) updates.validFrom = String(body.validFrom).trim();
+        if (body.validUntil !== undefined) updates.validUntil = String(body.validUntil).trim();
+        if (body.ctaText !== undefined) updates.ctaText = String(body.ctaText).trim();
+        if (body.ctaLink !== undefined) updates.ctaLink = String(body.ctaLink).trim();
+        if (body.popupEnabled !== undefined) updates.popupEnabled = Boolean(body.popupEnabled);
+        if (body.isActive !== undefined) updates.isActive = Boolean(body.isActive);
+
+        const updated = await withDb(
+            async () => {
+                const doc = await Notification.findOneAndUpdate(
+                    { id: req.params.id },
+                    { $set: updates },
+                    { returnDocument: 'after' }
+                );
+                if (!doc) return null;
+                const db = readJsonDb();
+                const it = (db.notifications || []).find(n => n.id === req.params.id);
+                if (it) {
+                    Object.assign(it, updates);
+                    writeJsonDb(db);
+                }
+                return cleanDoc(doc);
+            },
+            () => {
+                const db = readJsonDb();
+                const it = (db.notifications || []).find(n => n.id === req.params.id);
+                if (!it) return null;
+                Object.assign(it, updates);
+                writeJsonDb(db);
+                return { ...it };
+            }
+        );
+        if (!updated) return res.status(404).json({ error: 'Announcement/offer not found' });
+        res.json(updated);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to update announcement/offer' });
+    }
+});
+
+app.delete('/api/admin/notifications/:id', auth('admin'), async (req, res) => {
+    try {
+        const ok = await withDb(
+            async () => {
+                const removed = await Notification.findOneAndDelete({ id: req.params.id });
+                const db = readJsonDb();
+                const idx = (db.notifications || []).findIndex(n => n.id === req.params.id);
+                if (idx !== -1) {
+                    db.notifications.splice(idx, 1);
+                    writeJsonDb(db);
+                }
+                return !!removed || idx !== -1;
+            },
+            () => {
+                const db = readJsonDb();
+                const idx = (db.notifications || []).findIndex(n => n.id === req.params.id);
+                if (idx === -1) return false;
+                db.notifications.splice(idx, 1);
+                writeJsonDb(db);
+                return true;
+            }
+        );
+        if (!ok) return res.status(404).json({ error: 'Announcement/offer not found' });
+        res.json({ ok: true, id: req.params.id });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to delete announcement/offer' });
     }
 });
 
@@ -2580,6 +2747,18 @@ app.delete('/api/admin/subscriptions/:id', auth('admin'), async (req, res) => {
         res.status(500).json({ error: 'Failed to delete subscription' });
     }
 });
+
+const premiumRoutes = require('./routes/premiumRoutes');
+
+function optionalAuth(req, res, next) {
+    try {
+        const t = (req.headers.authorization || '').replace(/^Bearer /, '');
+        if (t) req.user = jwt.verify(t, secret);
+    } catch {}
+    next();
+}
+
+app.use('/api', optionalAuth, premiumRoutes);
 
 // -------------------------------------------------------------
 // API 404 & JSON Error Handlers (Never return HTML for /api/*)
