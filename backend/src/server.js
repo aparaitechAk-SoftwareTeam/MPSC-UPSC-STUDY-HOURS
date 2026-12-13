@@ -1564,6 +1564,18 @@ app.get('/api/admin/sessions', auth('admin'), async (req, res) => {
     }
 });
 
+app.get('/api/admin/plans', auth('admin'), async (req, res) => {
+    try {
+        const plans = await withDb(
+            async () => (await Plan.find().sort({ date: -1 }).lean()).map(cleanDoc),
+            () => readJsonDb().plans || []
+        );
+        res.json(plans);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch plans' });
+    }
+});
+
 app.get('/api/admin/tickets', auth('admin'), async (req, res) => {
     try {
         const users = await withDb(

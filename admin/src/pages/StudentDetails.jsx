@@ -2,33 +2,60 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   ArrowLeft,
-  Users,
   Timer,
   Clock,
   CheckCircle2,
   BookOpen,
-  Calendar,
-  Search,
-  Filter,
   Copy,
   Check,
   RefreshCw,
-  ExternalLink,
-  Flame,
-  Award,
   Trophy,
   Activity,
   AlertCircle,
   Mail,
   Shield,
-  Layers,
-  ChevronRight
+  BarChart3,
 } from 'lucide-react';
-import { AppShell } from '@/components/app-shell';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  LabelList,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { AppShell, useToday } from '@/components/app-shell';
+import { SubjectPerformanceCard } from '@/components/subject-performance-card';
+import { TopPerformingStudentsCard } from '@/components/top-students-card';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
+const API =
+  import.meta.env.VITE_API_URL ||
+  (typeof window !== 'undefined' && window.location?.hostname
+    ? window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+      ? 'http://localhost:4000/api'
+      : `http://${window.location.hostname}:4000/api`
+    : 'http://localhost:4000/api');
+
+const DAILY_TARGET_HOURS = 8;
+
+function toLocalDateKey(dateInput) {
+  if (!dateInput) return '';
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) {
+    return String(dateInput).slice(0, 10);
+  }
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
 
 export default function StudentDetailsPage({ data = {}, loading = false, load, onSignOut }) {
   const { studentId } = useParams();
@@ -38,13 +65,14 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
   const [localUsers, setLocalUsers] = useState(data.users || []);
   const [localSessions, setLocalSessions] = useState(data.sessions || []);
   const [localSubjects, setLocalSubjects] = useState(data.subjects || []);
+  const [localPlans, setLocalPlans] = useState(data.plans || []);
   const [localLoading, setLocalLoading] = useState(!data.users?.length);
   const [error, setError] = useState('');
   const [copiedId, setCopiedId] = useState(false);
 
-  // Filters for this student's sessions list
-  const [sessionSearch, setSessionSearch] = useState('');
-  const [modeFilter, setModeFilter] = useState('all');
+  // Graph controls: auto/active/7d/30d, and auto/daily8h/planned target
+  const [rangeView, setRangeView] = useState('auto'); // 'auto' | 'active' | '7d' | '30d'
+  const [targetMode, setTargetMode] = useState('auto'); // 'auto' | 'daily8h' | 'planned'
 
   // Fetch data if accessed via direct URL or page refresh
   useEffect(() => {
@@ -57,11 +85,11 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
         return;
       }
 
-      // If parent data already has users, sync them
       if (data.users?.length) {
         setLocalUsers(data.users);
         setLocalSessions(data.sessions || []);
         setLocalSubjects(data.subjects || []);
+        setLocalPlans(data.plans || []);
         setLocalLoading(false);
         return;
       }
@@ -69,26 +97,29 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
       try {
         setLocalLoading(true);
         setError('');
-        const [usersRes, sessionsRes, subjectsRes] = await Promise.all([
+        const [usersRes, sessionsRes, subjectsRes, plansRes] = await Promise.all([
           fetch(`${API}/admin/users`, { headers: { Authorization: `Bearer ${token}` } }),
           fetch(`${API}/admin/sessions`, { headers: { Authorization: `Bearer ${token}` } }),
           fetch(`${API}/admin/subjects`, { headers: { Authorization: `Bearer ${token}` } }),
+          fetch(`${API}/admin/plans`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null),
         ]);
 
         if (!usersRes.ok || !sessionsRes.ok || !subjectsRes.ok) {
           throw new Error('Failed to retrieve student records from server');
         }
 
-        const [users, sessions, subjects] = await Promise.all([
+        const [users, sessions, subjects, plans] = await Promise.all([
           usersRes.json(),
           sessionsRes.json(),
           subjectsRes.json(),
+          plansRes && plansRes.ok ? plansRes.json() : Promise.resolve([]),
         ]);
 
         if (!cancelled) {
           setLocalUsers(users);
           setLocalSessions(sessions);
           setLocalSubjects(subjects);
+          setLocalPlans(Array.isArray(plans) ? plans : []);
         }
       } catch (err) {
         if (!cancelled) {
@@ -104,19 +135,23 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
     return () => {
       cancelled = true;
     };
-  }, [studentId, data.users, data.sessions, data.subjects]);
+  }, [studentId, data.users, data.sessions, data.subjects, data.plans]);
 
   // Locate the student
   const student = useMemo(() => {
     return localUsers.find((u) => String(u.id) === String(studentId));
   }, [localUsers, studentId]);
 
-  // Filter this student's sessions
+  // Filter this student's sessions and plans
   const studentSessions = useMemo(() => {
     return (localSessions || []).filter((s) => String(s.userId) === String(studentId));
   }, [localSessions, studentId]);
 
-  // Overall calculations for this student
+  const studentPlans = useMemo(() => {
+    return (localPlans || []).filter((p) => String(p.userId) === String(studentId));
+  }, [localPlans, studentId]);
+
+  // Overall KPI calculations for this student
   const stats = useMemo(() => {
     if (!studentSessions.length) {
       return {
@@ -125,77 +160,186 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
         sessionCount: 0,
         avgFocus: 0,
         topSubject: null,
-        subjectBreakdown: [],
-        modeBreakdown: { Pomodoro: 0, Custom: 0, Stopwatch: 0 },
         lastActive: null,
       };
     }
 
-    const totalMinutes = studentSessions.reduce((acc, s) => acc + (s.minutes || 0), 0);
+    const totalMinutes = studentSessions.reduce((acc, s) => acc + (Number(s.minutes) || 0), 0);
     const totalHours = (totalMinutes / 60).toFixed(1);
     const avgFocus = Math.round(
-      studentSessions.reduce((acc, s) => acc + (s.focusScore || 90), 0) / studentSessions.length
+      studentSessions.reduce((acc, s) => acc + (Number(s.focusScore) || 90), 0) / studentSessions.length
     );
 
-    // Subject breakdown
     const subjectMins = {};
-    const modeCounts = { Pomodoro: 0, Custom: 0, Stopwatch: 0 };
     let latestTimestamp = 0;
 
     studentSessions.forEach((s) => {
       const sid = s.subjectId || 'general';
-      subjectMins[sid] = (subjectMins[sid] || 0) + (s.minutes || 0);
-
-      const m = s.mode || 'Pomodoro';
-      modeCounts[m] = (modeCounts[m] || 0) + 1;
+      subjectMins[sid] = (subjectMins[sid] || 0) + (Number(s.minutes) || 0);
 
       const t = new Date(s.startedAt || 0).getTime();
       if (t > latestTimestamp) latestTimestamp = t;
     });
 
-    const breakdown = Object.entries(subjectMins).map(([sid, mins]) => {
-      const subj = localSubjects.find((sub) => String(sub.id) === String(sid));
-      return {
-        subjectId: sid,
-        name: subj ? subj.name : 'General Studies',
-        paper: subj ? subj.paper : 'General',
-        minutes: mins,
-        hours: (mins / 60).toFixed(1),
-        percentage: totalMinutes > 0 ? Math.round((mins / totalMinutes) * 100) : 0,
-      };
+    let topSubject = null;
+    let maxMins = -1;
+    Object.entries(subjectMins).forEach(([sid, mins]) => {
+      if (mins > maxMins) {
+        maxMins = mins;
+        const subj = localSubjects.find((sub) => String(sub.id) === String(sid));
+        topSubject = {
+          name: subj ? subj.name : 'General Studies',
+          paper: subj ? subj.paper : 'General',
+          hours: (mins / 60).toFixed(1),
+        };
+      }
     });
-
-    breakdown.sort((a, b) => b.minutes - a.minutes);
 
     return {
       totalMinutes,
       totalHours,
       sessionCount: studentSessions.length,
       avgFocus,
-      topSubject: breakdown[0] || null,
-      subjectBreakdown: breakdown,
-      modeBreakdown: modeCounts,
+      topSubject,
       lastActive: latestTimestamp ? new Date(latestTimestamp) : null,
     };
   }, [studentSessions, localSubjects]);
 
-  // Filtered session records for table
-  const filteredSessions = useMemo(() => {
-    return studentSessions.filter((s) => {
-      const subj = localSubjects.find((sub) => String(sub.id) === String(s.subjectId));
-      const sName = subj ? subj.name.toLowerCase() : '';
-      const sPaper = subj ? subj.paper.toLowerCase() : '';
-      const q = sessionSearch.trim().toLowerCase();
+  const nowToday = useToday();
+  const todayKey = toLocalDateKey(nowToday || new Date());
 
-      const matchSearch = !q || sName.includes(q) || sPaper.includes(q);
-      const matchMode =
-        modeFilter === 'all' || (s.mode || 'Pomodoro').toLowerCase() === modeFilter.toLowerCase();
+  // Build Target vs Actual Study Hours graph data
+  const comparisonChart = useMemo(() => {
+    const today = nowToday ? new Date(nowToday) : new Date();
+    today.setHours(0, 0, 0, 0);
 
-      return matchSearch && matchMode;
+    const actualByDate = new Map();
+    const plannedByDate = new Map();
+    let latestSessionDate = null;
+
+    studentSessions.forEach((s) => {
+      const key = toLocalDateKey(s.startedAt);
+      if (!key) return;
+      const mins = Math.max(0, Number(s.minutes) || 0);
+      actualByDate.set(key, (actualByDate.get(key) || 0) + mins);
+      const d = new Date(`${key}T00:00:00`);
+      if (!Number.isNaN(d.getTime()) && (!latestSessionDate || d > latestSessionDate)) {
+        latestSessionDate = d;
+      }
     });
-  }, [studentSessions, localSubjects, sessionSearch, modeFilter]);
 
-  // Copy ID to clipboard
+    studentPlans.forEach((p) => {
+      const key = toLocalDateKey(p.date);
+      if (!key) return;
+      const mins = Math.max(0, Number(p.minutes) || 0);
+      plannedByDate.set(key, (plannedByDate.get(key) || 0) + mins);
+    });
+
+    // Check if student has sessions in the last 7 calendar days ending today
+    let hasRecent7d = false;
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(today);
+      d.setDate(today.getDate() - i);
+      if ((actualByDate.get(toLocalDateKey(d)) || 0) > 0) {
+        hasRecent7d = true;
+        break;
+      }
+    }
+
+    const effectiveRange =
+      rangeView === 'auto' ? (hasRecent7d ? '7d' : actualByDate.size > 0 ? 'active' : '7d') : rangeView;
+
+    let dayBuckets = [];
+    if (effectiveRange === 'active') {
+      const activeKeys = Array.from(actualByDate.keys()).sort().slice(-7);
+      dayBuckets = activeKeys.map((dateKey) => {
+        const d = new Date(`${dateKey}T00:00:00`);
+        return {
+          dateKey,
+          day: d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }),
+          fullDate: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' }),
+          actualMinutes: actualByDate.get(dateKey) || 0,
+          plannedMinutes: plannedByDate.get(dateKey) || 0,
+        };
+      });
+    } else {
+      const numDays = effectiveRange === '30d' ? 28 : 7;
+      let anchorEnd = today;
+      if (effectiveRange === '30d' && latestSessionDate) {
+        const diffDays = Math.floor((today.getTime() - latestSessionDate.getTime()) / (1000 * 60 * 60 * 24));
+        if (diffDays >= 28) {
+          anchorEnd = latestSessionDate;
+        }
+      }
+      for (let i = numDays - 1; i >= 0; i--) {
+        const d = new Date(anchorEnd);
+        d.setDate(anchorEnd.getDate() - i);
+        const dateKey = toLocalDateKey(d);
+        dayBuckets.push({
+          dateKey,
+          day: d.toLocaleDateString('en-IN', { weekday: 'short' }),
+          fullDate: d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' }),
+          actualMinutes: actualByDate.get(dateKey) || 0,
+          plannedMinutes: plannedByDate.get(dateKey) || 0,
+        });
+      }
+    }
+
+    const hasPlansInRange = dayBuckets.some((b) => b.plannedMinutes > 0);
+    const effectiveMode =
+      targetMode === 'auto' ? (hasPlansInRange ? 'planned' : 'daily8h') : targetMode;
+
+    let chartData = [];
+    if (effectiveRange === '30d') {
+      for (let w = 0; w < 4; w++) {
+        const slice = dayBuckets.slice(w * 7, (w + 1) * 7);
+        const weekActualMins = slice.reduce((acc, r) => acc + r.actualMinutes, 0);
+        const weekPlannedMins = slice.reduce((acc, r) => acc + r.plannedMinutes, 0);
+        const actualHours =
+          effectiveMode === 'daily8h'
+            ? parseFloat((weekActualMins / 60 / 7).toFixed(1))
+            : parseFloat((weekActualMins / 60).toFixed(1));
+        const targetHours =
+          effectiveMode === 'daily8h'
+            ? DAILY_TARGET_HOURS
+            : parseFloat((weekPlannedMins / 60).toFixed(1));
+        const rangeLabel =
+          slice.length > 0 ? `${slice[0].fullDate} – ${slice[slice.length - 1].fullDate}` : `Week ${w + 1}`;
+        chartData.push({
+          day: `Week ${w + 1}`,
+          fullDate:
+            effectiveMode === 'daily8h'
+              ? `Week ${w + 1} Avg/Day (${rangeLabel})`
+              : `Week ${w + 1} Total (${rangeLabel})`,
+          actualHours,
+          targetHours,
+        });
+      }
+    } else {
+      chartData = dayBuckets.map((b) => {
+        const actualHours = parseFloat((b.actualMinutes / 60).toFixed(1));
+        const targetHours =
+          effectiveMode === 'daily8h'
+            ? DAILY_TARGET_HOURS
+            : parseFloat((b.plannedMinutes / 60).toFixed(1));
+
+        return {
+          day: b.day,
+          fullDate: b.fullDate,
+          actualHours,
+          targetHours,
+        };
+      });
+    }
+
+    return {
+      chartData,
+      hasPlansInRange,
+      effectiveMode,
+      effectiveRange,
+    };
+  }, [studentSessions, studentPlans, rangeView, targetMode, todayKey]);
+
   const handleCopyId = () => {
     if (student?.id) {
       navigator.clipboard.writeText(student.id);
@@ -205,7 +349,6 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
     }
   };
 
-  // Refresh handler
   const handleRefresh = async () => {
     if (load) await load();
   };
@@ -255,7 +398,7 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
             <RefreshCw className="h-8 w-8 mx-auto animate-spin text-primary" />
             <h3 className="text-base font-bold text-foreground">Loading student details...</h3>
             <p className="text-xs text-muted-foreground max-w-sm mx-auto">
-              Retrieving student profile, verified study logs, and subject performance metrics.
+              Retrieving student profile and study metrics.
             </p>
           </div>
         )}
@@ -356,7 +499,6 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
                   </div>
                 </div>
 
-                {/* Quick Action Button to Sessions Leaderboard */}
                 <div className="flex items-center gap-2 w-full md:w-auto">
                   <Link
                     to="/sessions"
@@ -438,251 +580,163 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
               </div>
             </div>
 
-            {/* Performance Breakdowns Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              {/* Subject Distribution */}
-              <div className="card-surface p-6 rounded-2xl border lg:col-span-2">
-                <div className="flex items-center justify-between mb-4">
-                  <div>
-                    <h3 className="text-base font-bold text-foreground flex items-center gap-2">
-                      <BookOpen size={16} className="text-primary" />
-                      Subject Time Allocation
-                    </h3>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      Distribution of study hours across GS papers and syllabus topics
-                    </p>
-                  </div>
-                  <span className="text-xs font-semibold text-muted-foreground">
-                    {stats.subjectBreakdown.length} {stats.subjectBreakdown.length === 1 ? 'subject' : 'subjects'}
-                  </span>
-                </div>
-
-                {stats.subjectBreakdown.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-muted-foreground">
-                    No subject study time recorded for this student yet.
-                  </div>
-                ) : (
-                  <div className="space-y-3.5 pt-1">
-                    {stats.subjectBreakdown.map((subj) => (
-                      <div key={subj.subjectId} className="space-y-1.5">
-                        <div className="flex items-center justify-between text-xs">
-                          <div className="font-semibold text-foreground flex items-center gap-2">
-                            <span>{subj.name}</span>
-                            <span className="text-[11px] font-normal text-muted-foreground">
-                              ({subj.paper})
-                            </span>
-                          </div>
-                          <span className="font-bold text-foreground">
-                            {subj.hours}h{' '}
-                            <span className="text-xs font-normal text-muted-foreground">
-                              ({subj.minutes}m · {subj.percentage}%)
-                            </span>
-                          </span>
-                        </div>
-                        <div className="w-full h-2.5 rounded-full bg-muted overflow-hidden">
-                          <div
-                            className="h-full bg-primary rounded-full transition-all"
-                            style={{ width: `${subj.percentage}%` }}
-                          />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Study Mode Breakdown */}
-              <div className="card-surface p-6 rounded-2xl border flex flex-col justify-between">
-                <div>
-                  <h3 className="text-base font-bold text-foreground flex items-center gap-2 mb-1">
-                    <Layers size={16} className="text-primary" />
-                    Study Method Distribution
-                  </h3>
-                  <p className="text-xs text-muted-foreground mb-4">
-                    Sessions logged by timer mode
-                  </p>
-
-                  <div className="space-y-3">
-                    {[
-                      { mode: 'Pomodoro', count: stats.modeBreakdown.Pomodoro || 0, color: 'bg-emerald-500' },
-                      { mode: 'Custom Timer', count: stats.modeBreakdown.Custom || 0, color: 'bg-blue-500' },
-                      { mode: 'Stopwatch', count: stats.modeBreakdown.Stopwatch || 0, color: 'bg-amber-500' },
-                    ].map((item) => {
-                      const total = stats.sessionCount || 1;
-                      const pct = Math.round((item.count / total) * 100);
-                      return (
-                        <div key={item.mode} className="p-3 rounded-xl border bg-muted/30 space-y-1.5">
-                          <div className="flex items-center justify-between text-xs font-medium">
-                            <span className="text-foreground font-semibold">{item.mode}</span>
-                            <span className="text-muted-foreground">
-                              {item.count} sessions ({pct}%)
-                            </span>
-                          </div>
-                          <div className="w-full h-1.5 rounded-full bg-muted overflow-hidden">
-                            <div className={cn('h-full rounded-full', item.color)} style={{ width: `${pct}%` }} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="mt-4 pt-3 border-t text-[11px] text-muted-foreground">
-                  Aspirant prepares using focused intervals and structured revisions.
-                </div>
-              </div>
-            </div>
-
-            {/* Study Session Records Table */}
+            {/* Clean Target vs Actual Study Hours Graph */}
             <section className="card-surface p-6 rounded-2xl border">
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-5">
-                <div>
-                  <h3 className="text-base font-bold text-foreground flex items-center gap-2">
-                    <Timer size={16} className="text-primary" />
-                    Study Session Logs for {student.name}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
+                <div className="flex items-center gap-2.5">
+                  <div className="h-8 w-8 rounded-lg bg-[#6D4AFF]/10 text-[#6D4AFF] grid place-items-center">
+                    <BarChart3 size={17} />
+                  </div>
+                  <h3 className="text-base font-bold text-foreground">
+                    Target vs Actual Study Hours
                   </h3>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    Chronological history of study blocks, duration, and recorded focus scores
-                  </p>
                 </div>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto">
-                  {/* Mode Filter */}
-                  <div className="inline-flex rounded-lg border bg-muted/40 p-1 text-xs font-medium">
-                    {['all', 'Pomodoro', 'Custom', 'Stopwatch'].map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setModeFilter(m)}
-                        className={cn(
-                          'px-2.5 py-1 rounded-md capitalize transition-colors',
-                          modeFilter === m
-                            ? 'bg-card text-foreground font-semibold shadow-xs'
-                            : 'text-muted-foreground hover:text-foreground'
-                        )}
-                      >
-                        {m === 'all' ? 'All' : m}
-                      </button>
-                    ))}
+                <div className="flex flex-wrap items-center gap-4">
+                  {/* Inline Dot Legend */}
+                  <div className="flex items-center gap-4 text-xs font-medium text-foreground">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2.5 w-2.5 rounded-full bg-[#6D4AFF]" />
+                      Target Hours
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-2.5 w-2.5 rounded-full bg-[#10C479]" />
+                      Actual Hours
+                    </span>
+                  </div>
+
+                  {/* Clean Range & Target Selectors */}
+                  <div className="flex items-center gap-2">
+                    <div className="inline-flex rounded-lg border bg-muted/40 p-0.5 text-[11px] font-medium">
+                      {[
+                        { key: 'daily8h', label: '8h Goal' },
+                        { key: 'planned', label: 'Planned' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setTargetMode(opt.key)}
+                          className={cn(
+                            'px-2.5 py-1 rounded-md transition-colors',
+                            comparisonChart.effectiveMode === opt.key
+                              ? 'bg-card text-foreground font-semibold shadow-xs'
+                              : 'text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="inline-flex rounded-lg border bg-muted/40 p-0.5 text-[11px] font-medium">
+                      {[
+                        { key: 'active', label: 'Active Days' },
+                        { key: '7d', label: 'Last 7 Days' },
+                        { key: '30d', label: 'Last 30 Days' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          onClick={() => setRangeView(opt.key)}
+                          className={cn(
+                            'px-2.5 py-1 rounded-md transition-colors',
+                            comparisonChart.effectiveRange === opt.key
+                              ? 'bg-card text-foreground font-semibold shadow-xs'
+                              : 'text-muted-foreground hover:text-foreground'
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Search within student's sessions */}
-              <div className="relative mb-4">
-                <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-                <input
-                  type="text"
-                  value={sessionSearch}
-                  onChange={(e) => setSessionSearch(e.target.value)}
-                  placeholder="Filter sessions by subject name or paper..."
-                  className="w-full pl-9 pr-4 py-2 rounded-xl border bg-background text-xs focus:outline-none focus:ring-2 focus:ring-primary"
-                />
-                {sessionSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setSessionSearch('')}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground hover:text-foreground"
+              <div className="h-72 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={comparisonChart.chartData}
+                    margin={{ top: 22, right: 16, left: 4, bottom: 4 }}
+                    barGap={8}
                   >
-                    Clear
-                  </button>
-                )}
-              </div>
-
-              {/* Sessions Table */}
-              <div className="overflow-x-auto rounded-xl border">
-                <table className="w-full text-left text-sm">
-                  <thead className="bg-muted/50 border-b text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                    <tr>
-                      <th className="py-3 px-4">Subject</th>
-                      <th className="py-3 px-4">Paper</th>
-                      <th className="py-3 px-4">Mode</th>
-                      <th className="py-3 px-4">Duration</th>
-                      <th className="py-3 px-4">Focus Score</th>
-                      <th className="py-3 px-4 text-right">Date & Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border">
-                    {filteredSessions.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="py-10 text-center text-xs text-muted-foreground">
-                          {sessionSearch
-                            ? `No sessions matching "${sessionSearch}".`
-                            : 'No study sessions recorded for this student.'}
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredSessions.map((s) => {
-                        const subj = localSubjects.find((sub) => String(sub.id) === String(s.subjectId));
-                        const dateFormatted = s.startedAt
-                          ? new Date(s.startedAt).toLocaleString('en-IN', {
-                              day: 'numeric',
-                              month: 'short',
-                              year: 'numeric',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : 'Recent';
-
-                        return (
-                          <tr key={s.id} className="hover:bg-muted/40 transition-colors">
-                            <td className="py-3.5 px-4 font-semibold text-foreground text-xs">
-                              {subj ? subj.name : 'General Studies'}
-                            </td>
-                            <td className="py-3.5 px-4 text-xs text-muted-foreground">
-                              {subj ? subj.paper : 'GS Paper'}
-                            </td>
-                            <td className="py-3.5 px-4">
-                              <span className="inline-block px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary/10 text-primary">
-                                {s.mode || 'Pomodoro'}
-                              </span>
-                            </td>
-                            <td className="py-3.5 px-4 font-bold text-foreground text-xs">
-                              {s.minutes} min{' '}
-                              <span className="text-xs font-normal text-muted-foreground">
-                                ({(s.minutes / 60).toFixed(1)}h)
-                              </span>
-                            </td>
-                            <td className="py-3.5 px-4">
-                              <div className="flex items-center gap-2">
-                                <div className="w-16 h-2 rounded-full bg-muted overflow-hidden">
-                                  <div
-                                    className={cn(
-                                      'h-full rounded-full',
-                                      (s.focusScore || 90) >= 85
-                                        ? 'bg-emerald-500'
-                                        : (s.focusScore || 90) >= 70
-                                        ? 'bg-amber-500'
-                                        : 'bg-rose-500'
-                                    )}
-                                    style={{ width: `${s.focusScore || 90}%` }}
-                                  />
-                                </div>
-                                <span
-                                  className={cn(
-                                    'text-xs font-bold',
-                                    (s.focusScore || 90) >= 85
-                                      ? 'text-emerald-600 dark:text-emerald-400'
-                                      : (s.focusScore || 90) >= 70
-                                      ? 'text-amber-600 dark:text-amber-400'
-                                      : 'text-rose-600 dark:text-rose-400'
-                                  )}
-                                >
-                                  {s.focusScore || 90}%
-                                </span>
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4 text-xs text-muted-foreground text-right whitespace-nowrap">
-                              {dateFormatted}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
+                    <CartesianGrid vertical={false} stroke="var(--border)" strokeOpacity={0.7} />
+                    <XAxis
+                      dataKey="day"
+                      tickLine={false}
+                      axisLine={{ stroke: 'var(--border)' }}
+                      tick={{ fill: 'var(--muted-foreground)', fontSize: 12, fontWeight: 500 }}
+                      dy={6}
+                    />
+                    <YAxis
+                      tickLine={false}
+                      axisLine={{ stroke: 'var(--border)' }}
+                      tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
+                      domain={[0, (dataMax) => Math.max(10, Math.ceil(dataMax + 1.5))]}
+                      label={{
+                        value: 'Study Hours',
+                        angle: -90,
+                        position: 'insideLeft',
+                        offset: 6,
+                        style: { fill: 'var(--muted-foreground)', fontSize: 12, textAnchor: 'middle' },
+                      }}
+                    />
+                    <Tooltip
+                      cursor={{ fill: 'var(--accent)', opacity: 0.4 }}
+                      contentStyle={{
+                        background: 'var(--popover)',
+                        border: '1px solid var(--border)',
+                        borderRadius: 10,
+                        fontSize: 12,
+                      }}
+                      labelFormatter={(_, p) => (p?.[0]?.payload ? p[0].payload.fullDate : '')}
+                      formatter={(value, name) => [`${value}h`, name]}
+                    />
+                    <Bar
+                      dataKey="targetHours"
+                      name="Target Hours"
+                      fill="#6D4AFF"
+                      radius={[8, 8, 0, 0]}
+                      maxBarSize={52}
+                    >
+                      <LabelList
+                        dataKey="targetHours"
+                        position="top"
+                        style={{ fill: 'var(--foreground)', fontSize: 12, fontWeight: 600 }}
+                      />
+                    </Bar>
+                    <Bar
+                      dataKey="actualHours"
+                      name="Actual Hours"
+                      fill="#10C479"
+                      radius={[8, 8, 0, 0]}
+                      maxBarSize={52}
+                    >
+                      <LabelList
+                        dataKey="actualHours"
+                        position="top"
+                        style={{ fill: 'var(--foreground)', fontSize: 12, fontWeight: 600 }}
+                      />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
               </div>
             </section>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <TopPerformingStudentsCard
+                users={localUsers}
+                sessions={localSessions}
+                loading={localLoading}
+                highlightStudentId={studentId}
+              />
+
+              <SubjectPerformanceCard
+                sessions={studentSessions}
+                subjects={localSubjects}
+                loading={localLoading}
+              />
+            </div>
           </>
         )}
       </div>
