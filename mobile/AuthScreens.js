@@ -261,6 +261,11 @@ export default function AuthScreens({
   isDark: propIsDark,
   onToggleTheme: propOnToggleTheme,
 }) {
+  const [showServerModal, setShowServerModal] = useState(false);
+  const [serverInput, setServerInput] = useState(getApiBase());
+  const [serverStatusMsg, setServerStatusMsg] = useState("");
+  const [isPingingServer, setIsPingingServer] = useState(false);
+
   const [internalDark, setInternalDark] = useState(() => {
     if (propIsDark !== undefined) return propIsDark;
     if (Platform.OS === "web" && typeof localStorage !== "undefined") {
@@ -370,7 +375,7 @@ export default function AuthScreens({
       return data;
     } catch (e) {
       const msg = (e.message && e.message.includes("fetch"))
-        ? "Unable to reach server. Please ensure the backend server is running on port 4000."
+        ? "Unable to reach server. Please check your internet connection and try again."
         : e.message;
       setLocalError(msg);
       return null;
@@ -546,7 +551,7 @@ export default function AuthScreens({
       setScreen("forgot-reset");
     } catch (e) {
       const msg = (e.message && e.message.includes("fetch"))
-        ? "Unable to reach server. Please ensure the backend server is running on port 4000."
+        ? "Unable to reach server. Please check your internet connection and try again."
         : e.message;
       setLocalError(msg);
     } finally {
@@ -592,7 +597,7 @@ export default function AuthScreens({
       setScreen("forgot-success");
     } catch (e) {
       const msg = (e.message && e.message.includes("fetch"))
-        ? "Unable to reach server. Please ensure the backend server is running on port 4000."
+        ? "Unable to reach server. Please check your internet connection and try again."
         : e.message;
       setLocalError(msg);
     } finally {
@@ -1458,6 +1463,107 @@ export default function AuthScreens({
 
 
         </KeyboardAvoidingView>
+
+        {/* Server Connection Configuration Modal */}
+        <Modal
+          visible={showServerModal}
+          animationType="fade"
+          transparent
+          onRequestClose={() => setShowServerModal(false)}
+        >
+          <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "center", alignItems: "center", padding: 20 }}>
+            <View style={{ backgroundColor: theme.cardBg, borderColor: theme.cardBorder, borderWidth: 1, borderRadius: 20, padding: 22, width: "100%", maxWidth: 440 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Ionicons name="server" size={20} color={GREEN} />
+                  <Text style={[styles.heading, { color: theme.heading, marginBottom: 0, fontSize: 18 }]}>Backend Server</Text>
+                </View>
+                <TouchableOpacity onPress={() => setShowServerModal(false)} style={{ padding: 4 }}>
+                  <Ionicons name="close" size={22} color={theme.heading} />
+                </TouchableOpacity>
+              </View>
+
+              <Text style={{ fontSize: 13, color: theme.subtitle, marginBottom: 10 }}>
+                Active Endpoint: <Text style={{ fontWeight: "700", color: theme.heading }}>{getApiBase()}</Text>
+              </Text>
+
+              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.label, marginBottom: 4 }}>Server Base URL (with /api):</Text>
+              <TextInput
+                value={serverInput}
+                onChangeText={setServerInput}
+                placeholder="https://mpsc-upsc-study-hours.onrender.com/api"
+                placeholderTextColor={theme.placeholder}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={{
+                  backgroundColor: theme.inputBg,
+                  borderColor: theme.inputBorder,
+                  borderWidth: 1,
+                  borderRadius: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  color: theme.inputText,
+                  fontSize: 13,
+                  marginBottom: 10
+                }}
+              />
+
+              {Boolean(serverStatusMsg) && (
+                <View style={{ backgroundColor: serverStatusMsg.includes("Connected") ? "#ECFDF5" : "#FEF2F2", borderColor: serverStatusMsg.includes("Connected") ? "#A7F3D0" : "#FECACA", borderWidth: 1, borderRadius: 8, padding: 8, marginBottom: 10 }}>
+                  <Text style={{ fontSize: 12, color: serverStatusMsg.includes("Connected") ? "#065F46" : "#991B1B" }}>{serverStatusMsg}</Text>
+                </View>
+              )}
+
+              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.label, marginBottom: 6 }}>Quick Presets:</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+                <TouchableOpacity
+                  onPress={() => handleApplyPreset("https://mpsc-upsc-study-hours.onrender.com/api")}
+                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>☁️ Cloud (Render)</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => handleApplyPreset("http://192.168.1.5:4000/api")}
+                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>Wi-Fi LAN (192.168.1.5)</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => handleApplyPreset("http://10.0.2.2:4000/api")}
+                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>Emulator (10.0.2.2)</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => handleApplyPreset("")}
+                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>Auto-Detect</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={{ flexDirection: "row", gap: 10 }}>
+                <TouchableOpacity
+                  onPress={() => handleTestServer()}
+                  disabled={isPingingServer}
+                  style={{ flex: 1, backgroundColor: GREEN, borderRadius: 10, paddingVertical: 11, alignItems: "center" }}
+                >
+                  {isPingingServer ? (
+                    <ActivityIndicator size="small" color="#fff" />
+                  ) : (
+                    <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>Test & Connect</Text>
+                  )}
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => setShowServerModal(false)}
+                  style={{ flex: 1, backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 10, paddingVertical: 11, alignItems: "center" }}
+                >
+                  <Text style={{ color: theme.heading, fontWeight: "600", fontSize: 13 }}>Done</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
       </SafeAreaView>
     </AuthThemeContext.Provider>
   );
