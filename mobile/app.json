@@ -20,18 +20,18 @@
         "VIBRATE",
         "ACCESS_NETWORK_STATE"
       ],
-      "usesCleartextTraffic": true,
       "softwareKeyboardLayoutMode": "pan"
     },
     "web": {
       "bundler": "metro"
     },
     "plugins": [
-      "expo-font"
+      "expo-font",
+      "expo-status-bar"
     ],
     "extra": {
       "eas": {
-        "projectId": "dce9cc9e-4da0-4062-bfe7-3bab08bd860b"
+        "projectId": "6adf2512-76b5-4bc1-96ab-58406633f80f"
       }
     }
   }

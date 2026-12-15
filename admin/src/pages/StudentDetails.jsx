@@ -22,8 +22,20 @@ import {
   Mail,
   Shield,
   Layers,
-  ChevronRight
+  ChevronRight,
+  Target,
+  TrendingUp
 } from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis
+} from 'recharts';
 import { AppShell } from '@/components/app-shell';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
@@ -45,6 +57,35 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
   // Filters for this student's sessions list
   const [sessionSearch, setSessionSearch] = useState('');
   const [modeFilter, setModeFilter] = useState('all');
+
+  // Target vs Actual Study Time Analytics
+  const [analyticsRange, setAnalyticsRange] = useState('daily');
+  const [studyAnalytics, setStudyAnalytics] = useState(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+
+  const loadStudyAnalytics = async (range = analyticsRange) => {
+    const token = localStorage.getItem('abhyas_admin_token');
+    if (!token || !studentId) return;
+    try {
+      setAnalyticsLoading(true);
+      const res = await fetch(
+        `${API}/admin/students/${encodeURIComponent(studentId)}/study-analytics?range=${encodeURIComponent(range)}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (res.ok) {
+        const json = await res.json();
+        setStudyAnalytics(json);
+      }
+    } catch {
+      // Keep page resilient if analytics endpoint fails
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadStudyAnalytics(analyticsRange);
+  }, [studentId, analyticsRange]);
 
   // Fetch data if accessed via direct URL or page refresh
   useEffect(() => {
@@ -208,6 +249,16 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
   // Refresh handler
   const handleRefresh = async () => {
     if (load) await load();
+    await loadStudyAnalytics(analyticsRange);
+  };
+
+  const formatMins = (totalMins) => {
+    const m = Math.max(0, Math.round(Number(totalMins) || 0));
+    const hrs = Math.floor(m / 60);
+    const rem = m % 60;
+    if (hrs > 0 && rem > 0) return `${hrs}h ${rem}m`;
+    if (hrs > 0) return `${hrs}h`;
+    return `${rem}m`;
   };
 
   return (
@@ -436,6 +487,209 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
                   {stats.topSubject ? `${stats.topSubject.hours}h · ${stats.topSubject.paper}` : 'No subject recorded'}
                 </p>
               </div>
+            </div>
+
+            {/* Study Time Progress & Target vs Actual Graph */}
+            <div className="card-surface p-6 rounded-2xl border space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-base font-bold text-foreground flex items-center gap-2">
+                    <Target size={17} className="text-primary" />
+                    Study Time Progress
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Custom study target synced from mobile app vs actual completed study sessions
+                  </p>
+                </div>
+
+                {/* Date Range Selector: Daily / Weekly / Monthly */}
+                <div className="inline-flex items-center rounded-xl border bg-muted/40 p-1 self-start sm:self-auto">
+                  {[
+                    { key: 'daily', label: 'Daily' },
+                    { key: 'weekly', label: 'Weekly' },
+                    { key: 'monthly', label: 'Monthly' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setAnalyticsRange(opt.key)}
+                      className={cn(
+                        'px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors',
+                        analyticsRange === opt.key
+                          ? 'bg-primary text-primary-foreground shadow-xs'
+                          : 'text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {analyticsLoading && !studyAnalytics ? (
+                <div className="py-10 text-center text-xs text-muted-foreground">
+                  Loading study target analytics...
+                </div>
+              ) : (
+                <>
+                  {/* Target vs Actual Summary Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="rounded-xl border bg-background/60 p-4">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Custom Study Target
+                      </span>
+                      <p className="mt-1.5 text-2xl font-extrabold text-foreground">
+                        {studyAnalytics?.customStudyTargetMinutes > 0
+                          ? `${formatMins(studyAnalytics.customStudyTargetMinutes)} / day`
+                          : 'Not set'}
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {studyAnalytics?.targetStudyTimeMinutes > 0
+                          ? `${formatMins(studyAnalytics.targetStudyTimeMinutes)} in selected range`
+                          : 'No daily target configured'}
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border bg-background/60 p-4">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Actual Study Time
+                      </span>
+                      <p className="mt-1.5 text-2xl font-extrabold text-foreground">
+                        {formatMins(studyAnalytics?.actualStudyTimeMinutes || 0)}
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        Today: {formatMins(studyAnalytics?.periods?.today?.actualMinutes || 0)} · Week:{' '}
+                        {formatMins(studyAnalytics?.periods?.week?.actualMinutes || 0)}
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border bg-background/60 p-4">
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        {studyAnalytics?.isExceeded ? 'Target Exceeded' : 'Remaining'}
+                      </span>
+                      <p
+                        className={cn(
+                          'mt-1.5 text-2xl font-extrabold',
+                          studyAnalytics?.isExceeded ? 'text-emerald-600 dark:text-emerald-400' : 'text-foreground'
+                        )}
+                      >
+                        {studyAnalytics?.isExceeded
+                          ? `+${formatMins(studyAnalytics.exceededMinutes)}`
+                          : studyAnalytics?.targetStudyTimeMinutes > 0
+                          ? formatMins(studyAnalytics.remainingMinutes)
+                          : '—'}
+                      </p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {studyAnalytics?.isExceeded
+                          ? 'Exceeded planned study time'
+                          : `Month: ${formatMins(studyAnalytics?.periods?.month?.actualMinutes || 0)}`}
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border bg-background/60 p-4">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          Study Progress
+                        </span>
+                        <TrendingUp size={14} className="text-primary" />
+                      </div>
+                      <p className="mt-1.5 text-2xl font-extrabold text-foreground">
+                        {studyAnalytics?.targetStudyTimeMinutes > 0
+                          ? `${studyAnalytics.progressPercentage}%`
+                          : '—'}
+                      </p>
+                      <div className="mt-2 h-2 w-full rounded-full bg-muted overflow-hidden">
+                        <div
+                          className={cn(
+                            'h-full rounded-full transition-all',
+                            studyAnalytics?.isExceeded ? 'bg-emerald-500' : 'bg-primary'
+                          )}
+                          style={{
+                            width: `${Math.min(100, Math.max(0, studyAnalytics?.progressPercentage || 0))}%`
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Target vs Actual Bar Chart */}
+                  <div className="rounded-xl border bg-background/40 p-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+                      <h4 className="text-sm font-bold text-foreground">
+                        Target vs Actual ({analyticsRange === 'daily' ? 'Last 7 Days' : analyticsRange === 'weekly' ? 'Last 4 Weeks' : 'Last 6 Months'})
+                      </h4>
+                      <span className="text-xs text-muted-foreground">
+                        Overall recorded: {formatMins(studyAnalytics?.periods?.overall?.actualMinutes || stats.totalMinutes)}
+                      </span>
+                    </div>
+
+                    <div className="h-72 w-full">
+                      {!studyAnalytics?.series?.length ? (
+                        <div className="h-full grid place-items-center text-xs text-muted-foreground">
+                          No study data available for this period.
+                        </div>
+                      ) : (
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart
+                            data={studyAnalytics.series}
+                            margin={{ top: 10, right: 12, left: -12, bottom: 0 }}
+                          >
+                            <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="4 4" />
+                            <XAxis
+                              dataKey="label"
+                              tickLine={false}
+                              axisLine={false}
+                              tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
+                            />
+                            <YAxis
+                              tickLine={false}
+                              axisLine={false}
+                              tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
+                              unit="h"
+                            />
+                            <Tooltip
+                              cursor={{ fill: 'var(--accent)' }}
+                              contentStyle={{
+                                background: 'var(--popover)',
+                                border: '1px solid var(--border)',
+                                borderRadius: 10,
+                                fontSize: 12
+                              }}
+                              labelFormatter={(_, payload) =>
+                                payload?.[0]?.payload
+                                  ? `${payload[0].payload.label} (${payload[0].payload.date})`
+                                  : ''
+                              }
+                              formatter={(value, name, item) => {
+                                const mins =
+                                  item?.dataKey === 'targetHours'
+                                    ? item.payload.targetMinutes
+                                    : item.payload.actualMinutes;
+                                return [formatMins(mins), name];
+                              }}
+                            />
+                            <Legend wrapperStyle={{ fontSize: 12 }} />
+                            <Bar
+                              dataKey="targetHours"
+                              name="Custom Target"
+                              fill="#94a3b8"
+                              radius={[6, 6, 0, 0]}
+                              maxBarSize={36}
+                            />
+                            <Bar
+                              dataKey="actualHours"
+                              name="Actual Study Time"
+                              fill="var(--chart-1)"
+                              radius={[6, 6, 0, 0]}
+                              maxBarSize={36}
+                            />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Performance Breakdowns Grid */}

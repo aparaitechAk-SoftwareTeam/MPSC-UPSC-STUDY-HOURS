@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   View,
   Text,
+  TextInput,
   TouchableOpacity,
   Switch,
   ScrollView,
@@ -24,6 +25,8 @@ export default function SettingsScreen({
   isDarkMode = false,
   toggleTheme,
   theme,
+  dailyGoalHours = 8,
+  onUpdateDailyGoal,
   onBack,
   onSignOut,
   onOpenReminders,
@@ -35,6 +38,7 @@ export default function SettingsScreen({
   const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
   const [deleteModalVisible, setDeleteModalVisible] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [customGoalInput, setCustomGoalInput] = useState(String(dailyGoalHours ?? 8));
 
   // Emerald green application theme tokens
   const C = theme || {
@@ -302,6 +306,111 @@ export default function SettingsScreen({
           </TouchableOpacity>
         ))}
       </View>
+
+      {/* SECTION: Daily Study Target */}
+      {Boolean(onUpdateDailyGoal) && (
+        <>
+          <Text
+            style={[
+              txt(11, true, C.muted),
+              { textTransform: 'uppercase', letterSpacing: 1, marginBottom: 8, marginLeft: 4 }
+            ]}
+          >
+            {lang === 'mr' ? 'दैनिक अभ्यास लक्ष्य' : 'Custom Study Target'}
+          </Text>
+          <View
+            style={{
+              backgroundColor: C.white,
+              borderRadius: 18,
+              borderWidth: 1,
+              borderColor: C.line,
+              padding: 16,
+              marginBottom: 20
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={txt(15, true, C.ink)}>
+                  {lang === 'mr' ? 'दैनंदिन अभ्यास ध्येय' : 'Daily Study Target'}
+                </Text>
+                <Text style={[txt(12, false, C.muted), { marginTop: 2 }]}>
+                  {lang === 'mr'
+                    ? `सध्याचे लक्ष्य: ${dailyGoalHours} तास / दिवस`
+                    : `Current target: ${dailyGoalHours}h / day (${Math.round(Number(dailyGoalHours) * 60)} min)`}
+                </Text>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+              {[2, 4, 6, 8, 10, 12].map((hr) => {
+                const active = Math.abs(Number(dailyGoalHours) - hr) < 0.01;
+                return (
+                  <TouchableOpacity
+                    key={hr}
+                    onPress={() => {
+                      setCustomGoalInput(String(hr));
+                      onUpdateDailyGoal(hr);
+                    }}
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 999,
+                      backgroundColor: active ? C.blue : C.soft,
+                      borderWidth: 1,
+                      borderColor: active ? C.blue : C.line
+                    }}
+                  >
+                    <Text style={txt(12, true, active ? '#ffffff' : C.ink)}>{hr}h</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <TextInput
+                value={customGoalInput}
+                onChangeText={setCustomGoalInput}
+                keyboardType="decimal-pad"
+                placeholder="e.g. 4.5"
+                placeholderTextColor={C.muted}
+                style={{
+                  flex: 1,
+                  backgroundColor: C.soft,
+                  borderWidth: 1,
+                  borderColor: C.line,
+                  borderRadius: 10,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  color: C.ink,
+                  fontSize: 13,
+                  fontWeight: '600'
+                }}
+              />
+              <TouchableOpacity
+                onPress={() => {
+                  const val = Number(customGoalInput);
+                  if (!Number.isFinite(val) || val < 0 || val > 24) {
+                    Alert.alert('Invalid Target', 'Please enter a valid number of hours between 0 and 24.');
+                    return;
+                  }
+                  onUpdateDailyGoal(val);
+                  Alert.alert('Target Saved', `Daily study target updated to ${val}h / day.`);
+                }}
+                style={{
+                  backgroundColor: C.blue,
+                  borderRadius: 10,
+                  paddingHorizontal: 14,
+                  paddingVertical: 9
+                }}
+              >
+                <Text style={txt(12, true, '#ffffff')}>
+                  {lang === 'mr' ? 'जतन करा' : 'Save'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </>
+      )}
 
       {/* SECTION A: Appearance */}
       <Text

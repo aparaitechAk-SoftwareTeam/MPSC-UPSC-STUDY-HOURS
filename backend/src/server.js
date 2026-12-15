@@ -1263,6 +1263,91 @@ app.patch('/api/me', auth(), async (req, res) => {
     }
 });
 
+// Update student's custom daily study target (synced with historical target log)
+app.patch('/api/users/me/study-target', auth(), async (req, res) => {
+    try {
+        const body = req.body || {};
+        let targetMinutes = null;
+        if (body.dailyGoalMinutes !== undefined && body.dailyGoalMinutes !== null && body.dailyGoalMinutes !== '') {
+            targetMinutes = Math.round(Number(body.dailyGoalMinutes));
+        } else if (body.dailyGoalHours !== undefined && body.dailyGoalHours !== null && body.dailyGoalHours !== '') {
+            targetMinutes = Math.round(Number(body.dailyGoalHours) * 60);
+        }
+
+        if (targetMinutes === null || !Number.isFinite(targetMinutes) || targetMinutes < 0 || targetMinutes > 1440) {
+            return res.status(400).json({ error: 'dailyGoalMinutes must be between 0 and 1440' });
+        }
+
+        const todayStr = new Date().toISOString().slice(0, 10);
+
+        const buildUpdatedFields = (existingUser) => {
+            const prevMinutes = existingUser?.dailyGoalMinutes != null ? Number(existingUser.dailyGoalMinutes) : 480;
+            const history = Array.isArray(existingUser?.studyTargetHistory)
+                ? existingUser.studyTargetHistory.map(h => ({
+                    targetMinutes: Number(h.targetMinutes),
+                    effectiveFrom: String(h.effectiveFrom).slice(0, 10)
+                }))
+                : [];
+
+            if (history.length === 0 && prevMinutes !== targetMinutes) {
+                history.push({ targetMinutes: prevMinutes, effectiveFrom: '1970-01-01' });
+            }
+
+            const existingTodayIdx = history.findIndex(h => h.effectiveFrom === todayStr);
+            if (existingTodayIdx !== -1) {
+                history[existingTodayIdx].targetMinutes = targetMinutes;
+            } else {
+                history.push({ targetMinutes, effectiveFrom: todayStr });
+            }
+            history.sort((a, b) => a.effectiveFrom.localeCompare(b.effectiveFrom));
+
+            return { dailyGoalMinutes: targetMinutes, studyTargetHistory: history };
+        };
+
+        const updated = await withDb(
+            async () => {
+                const existing = await User.findOne({ id: req.user.id }).lean();
+                if (!existing) return null;
+                const fields = buildUpdatedFields(existing);
+                const doc = await User.findOneAndUpdate(
+                    { id: req.user.id },
+                    { $set: fields },
+                    { returnDocument: 'after' }
+                ).lean();
+
+                const db = readJsonDb();
+                const jUser = (db.users || []).find(u => u.id === req.user.id);
+                if (jUser) {
+                    Object.assign(jUser, fields);
+                    writeJsonDb(db);
+                }
+                return cleanDoc(doc);
+            },
+            () => {
+                const db = readJsonDb();
+                const jUser = (db.users || []).find(u => u.id === req.user.id);
+                if (!jUser) return null;
+                const fields = buildUpdatedFields(jUser);
+                Object.assign(jUser, fields);
+                writeJsonDb(db);
+                return { ...jUser };
+            }
+        );
+
+        if (!updated) return res.status(404).json({ error: 'User not found' });
+
+        res.json({
+            success: true,
+            userId: req.user.id,
+            dailyGoalMinutes: updated.dailyGoalMinutes,
+            dailyGoalHours: Number((updated.dailyGoalMinutes / 60).toFixed(2)),
+            studyTargetHistory: updated.studyTargetHistory || []
+        });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to update study target' });
+    }
+});
+
 // Self account deletion
 app.delete('/api/users/me', auth(), async (req, res) => {
     try {
@@ -2083,6 +2168,222 @@ app.get('/api/admin/users', auth('admin'), async (req, res) => {
         res.json(users);
     } catch (err) {
         res.status(500).json({ error: 'Failed to fetch users' });
+    }
+});
+
+function getTargetMinutesForDate(student, dateStr) {
+    const fallback = student?.dailyGoalMinutes != null ? Number(student.dailyGoalMinutes) : 480;
+    const history = Array.isArray(student?.studyTargetHistory) ? student.studyTargetHistory : [];
+    if (history.length === 0) return Math.max(0, fallback);
+    const sorted = [...history].sort((a, b) => String(a.effectiveFrom).localeCompare(String(b.effectiveFrom)));
+    let active = sorted[0].effectiveFrom <= dateStr ? Number(sorted[0].targetMinutes) : fallback;
+    for (const entry of sorted) {
+        if (String(entry.effectiveFrom).slice(0, 10) <= dateStr) {
+            active = Number(entry.targetMinutes);
+        }
+    }
+    return Math.max(0, Number.isFinite(active) ? active : fallback);
+}
+
+function buildPeriodStats(actualMinutes, targetMinutes) {
+    const actual = Math.max(0, Math.round(Number(actualMinutes) || 0));
+    const target = Math.max(0, Math.round(Number(targetMinutes) || 0));
+    const remainingMinutes = Math.max(0, target - actual);
+    const exceededMinutes = Math.max(0, actual - target);
+    const progressPercentage = target > 0 ? Math.round((actual / target) * 100) : 0;
+    return {
+        actualMinutes: actual,
+        targetMinutes: target,
+        remainingMinutes,
+        exceededMinutes,
+        progressPercentage,
+        isExceeded: target > 0 && actual > target
+    };
+}
+
+function formatDateYMD(d) {
+    return d.toISOString().slice(0, 10);
+}
+
+app.get('/api/admin/students/:id/study-analytics', auth('admin'), async (req, res) => {
+    try {
+        const studentId = String(req.params.id || '').trim();
+        const range = ['daily', 'weekly', 'monthly'].includes(req.query.range) ? req.query.range : 'daily';
+
+        const student = await withDb(
+            async () => {
+                const u = await User.findOne({ id: studentId }, '-passwordHash').lean();
+                return u ? cleanDoc(u) : null;
+            },
+            () => {
+                const u = (readJsonDb().users || []).find(x => String(x.id) === studentId);
+                return u ? publicUser(u) : null;
+            }
+        );
+
+        if (!student) {
+            return res.status(404).json({ error: 'Student not found' });
+        }
+
+        const sessions = await withDb(
+            async () => (await Session.find({ userId: student.id }).lean()).map(cleanDoc),
+            () => (readJsonDb().sessions || []).filter(s => String(s.userId) === String(student.id))
+        );
+
+        const actualByDate = {};
+        let overallActualMinutes = 0;
+        for (const s of sessions || []) {
+            const mins = Math.max(0, Number(s.minutes) || 0);
+            overallActualMinutes += mins;
+            const dateKey = String(s.startedAt || '').slice(0, 10);
+            if (dateKey && /^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+                actualByDate[dateKey] = (actualByDate[dateKey] || 0) + mins;
+            }
+        }
+
+        const now = new Date();
+        const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+        const todayStr = formatDateYMD(todayUtc);
+        const currentTargetMinutes = getTargetMinutesForDate(student, todayStr);
+
+        // Today period
+        const todayStats = buildPeriodStats(actualByDate[todayStr] || 0, currentTargetMinutes);
+
+        // Last 7 days (This week)
+        let weekActual = 0;
+        let weekTarget = 0;
+        for (let i = 6; i >= 0; i--) {
+            const d = new Date(todayUtc);
+            d.setUTCDate(d.getUTCDate() - i);
+            const key = formatDateYMD(d);
+            weekActual += actualByDate[key] || 0;
+            weekTarget += getTargetMinutesForDate(student, key);
+        }
+        const weekStats = buildPeriodStats(weekActual, weekTarget);
+
+        // Current month to date
+        let monthActual = 0;
+        let monthTarget = 0;
+        const daysElapsedInMonth = todayUtc.getUTCDate();
+        for (let day = 1; day <= daysElapsedInMonth; day++) {
+            const d = new Date(Date.UTC(todayUtc.getUTCFullYear(), todayUtc.getUTCMonth(), day));
+            const key = formatDateYMD(d);
+            monthActual += actualByDate[key] || 0;
+            monthTarget += getTargetMinutesForDate(student, key);
+        }
+        const monthStats = buildPeriodStats(monthActual, monthTarget);
+
+        // Build chart series for requested dateRange
+        const series = [];
+        if (range === 'daily') {
+            for (let i = 6; i >= 0; i--) {
+                const d = new Date(todayUtc);
+                d.setUTCDate(d.getUTCDate() - i);
+                const key = formatDateYMD(d);
+                const actualMins = actualByDate[key] || 0;
+                const targetMins = getTargetMinutesForDate(student, key);
+                const dayName = d.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' });
+                const dayNum = d.getUTCDate();
+                series.push({
+                    label: `${dayName} ${dayNum}`,
+                    date: key,
+                    targetMinutes: targetMins,
+                    actualMinutes: actualMins,
+                    targetHours: Number((targetMins / 60).toFixed(2)),
+                    actualHours: Number((actualMins / 60).toFixed(2)),
+                    progressPercentage: targetMins > 0 ? Math.round((actualMins / targetMins) * 100) : 0
+                });
+            }
+        } else if (range === 'weekly') {
+            for (let w = 3; w >= 0; w--) {
+                let wActual = 0;
+                let wTarget = 0;
+                const endD = new Date(todayUtc);
+                endD.setUTCDate(endD.getUTCDate() - w * 7);
+                const startD = new Date(endD);
+                startD.setUTCDate(startD.getUTCDate() - 6);
+                for (let i = 0; i < 7; i++) {
+                    const d = new Date(startD);
+                    d.setUTCDate(d.getUTCDate() + i);
+                    const key = formatDateYMD(d);
+                    wActual += actualByDate[key] || 0;
+                    wTarget += getTargetMinutesForDate(student, key);
+                }
+                const label = `${startD.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })}`;
+                series.push({
+                    label,
+                    date: `${formatDateYMD(startD)}..${formatDateYMD(endD)}`,
+                    targetMinutes: wTarget,
+                    actualMinutes: wActual,
+                    targetHours: Number((wTarget / 60).toFixed(2)),
+                    actualHours: Number((wActual / 60).toFixed(2)),
+                    progressPercentage: wTarget > 0 ? Math.round((wActual / wTarget) * 100) : 0
+                });
+            }
+        } else {
+            for (let m = 5; m >= 0; m--) {
+                const mDate = new Date(Date.UTC(todayUtc.getUTCFullYear(), todayUtc.getUTCMonth() - m, 1));
+                const year = mDate.getUTCFullYear();
+                const monthIdx = mDate.getUTCMonth();
+                const isCurrentMonth = year === todayUtc.getUTCFullYear() && monthIdx === todayUtc.getUTCMonth();
+                const daysInMonth = isCurrentMonth
+                    ? todayUtc.getUTCDate()
+                    : new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate();
+                let mActual = 0;
+                let mTarget = 0;
+                for (let day = 1; day <= daysInMonth; day++) {
+                    const d = new Date(Date.UTC(year, monthIdx, day));
+                    const key = formatDateYMD(d);
+                    mActual += actualByDate[key] || 0;
+                    mTarget += getTargetMinutesForDate(student, key);
+                }
+                const label = mDate.toLocaleDateString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' });
+                series.push({
+                    label,
+                    date: `${year}-${String(monthIdx + 1).padStart(2, '0')}`,
+                    targetMinutes: mTarget,
+                    actualMinutes: mActual,
+                    targetHours: Number((mTarget / 60).toFixed(2)),
+                    actualHours: Number((mActual / 60).toFixed(2)),
+                    progressPercentage: mTarget > 0 ? Math.round((mActual / mTarget) * 100) : 0
+                });
+            }
+        }
+
+        const rangeTotals = series.reduce(
+            (acc, item) => {
+                acc.actual += item.actualMinutes;
+                acc.target += item.targetMinutes;
+                return acc;
+            },
+            { actual: 0, target: 0 }
+        );
+        const rangeStats = buildPeriodStats(rangeTotals.actual, rangeTotals.target);
+
+        res.json({
+            studentId: student.id,
+            customStudyTargetMinutes: currentTargetMinutes,
+            customStudyTargetHours: Number((currentTargetMinutes / 60).toFixed(2)),
+            dateRange: range,
+            actualStudyTimeMinutes: rangeStats.actualMinutes,
+            targetStudyTimeMinutes: rangeStats.targetMinutes,
+            remainingMinutes: rangeStats.remainingMinutes,
+            exceededMinutes: rangeStats.exceededMinutes,
+            progressPercentage: rangeStats.progressPercentage,
+            isExceeded: rangeStats.isExceeded,
+            periods: {
+                today: todayStats,
+                week: weekStats,
+                month: monthStats,
+                overall: {
+                    actualMinutes: Math.round(overallActualMinutes),
+                    sessionCount: (sessions || []).length
+                }
+            },
+            series
+        });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to calculate student study analytics' });
     }
 });
 

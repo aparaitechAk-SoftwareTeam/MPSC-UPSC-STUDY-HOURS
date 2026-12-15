@@ -1313,6 +1313,31 @@ function MainApp() {
     }).catch(() => {});
   }, []);
 
+  useEffect(() => {
+    if (user?.dailyGoalMinutes != null && Number.isFinite(Number(user.dailyGoalMinutes))) {
+      const hrs = Number((Number(user.dailyGoalMinutes) / 60).toFixed(2));
+      setDailyGoalHours(hrs);
+      AsyncStorage.setItem('abhyas_daily_goal', String(hrs)).catch(() => {});
+    }
+  }, [user?.dailyGoalMinutes]);
+
+  const updateDailyGoalHours = async (hours) => {
+    const num = Number(hours);
+    if (!Number.isFinite(num) || num < 0 || num > 24) return;
+    const mins = Math.round(num * 60);
+    const cleanHours = Number((mins / 60).toFixed(2));
+    setDailyGoalHours(cleanHours);
+    AsyncStorage.setItem('abhyas_daily_goal', String(cleanHours)).catch(() => {});
+    setUser((prev) => (prev ? { ...prev, dailyGoalMinutes: mins } : prev));
+    if (token) {
+      try {
+        await req('/users/me/study-target', 'PATCH', { dailyGoalMinutes: mins });
+      } catch (e) {
+        console.warn('[Study target sync failed]', e?.message);
+      }
+    }
+  };
+
   function toggleTheme() {
     setIsDark(prev => {
       const next = !prev;
@@ -4135,7 +4160,32 @@ function MainApp() {
               </View>
               <Text style={txt(12, false, C.muted)}>
                 {todayPlannedMinutes} {t('minPlanned')} ({Math.floor(todayPlannedMinutes / 60)}h {todayPlannedMinutes % 60}m) • {dailyGoalHours}h ({dailyGoalHours * 60}m)
+                {todayPlannedMinutes} {t('minPlanned')} ({Math.floor(todayPlannedMinutes / 60)}h {todayPlannedMinutes % 60}m) • {dailyGoalHours}h ({Math.round(dailyGoalHours * 60)}m)
               </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+                <Text style={[txt(11, true, C.muted), { marginRight: 2 }]}>
+                  {t('dailyTargetLabel', 'Target:') }
+                </Text>
+                {[2, 4, 6, 8, 10, 12].map((hr) => {
+                  const active = Math.abs(Number(dailyGoalHours) - hr) < 0.01;
+                  return (
+                    <TouchableOpacity
+                      key={hr}
+                      onPress={() => updateDailyGoalHours(hr)}
+                      style={{
+                        paddingHorizontal: 9,
+                        paddingVertical: 4,
+                        borderRadius: 999,
+                        backgroundColor: active ? C.blue : C.soft,
+                        borderWidth: 1,
+                        borderColor: active ? C.blue : C.line
+                      }}
+                    >
+                      <Text style={txt(11, true, active ? '#ffffff' : C.ink)}>{hr}h</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
             </Card>
 
             <View style={{ marginBottom: 6 }}>
@@ -5972,6 +6022,8 @@ function MainApp() {
               isDarkMode={isDark}
               toggleTheme={toggleTheme}
               theme={C}
+              dailyGoalHours={dailyGoalHours}
+              onUpdateDailyGoal={updateDailyGoalHours}
               onBack={() => setSettingsOpen(false)}
               onSignOut={handleSignOut}
               onOpenReminders={() => {

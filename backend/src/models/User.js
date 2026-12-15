@@ -68,6 +68,22 @@ const userSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: ''
+    },
+    dailyGoalMinutes: {
+      type: Number,
+      default: 480,
+      min: 0,
+      max: 1440
+    },
+    studyTargetHistory: {
+      type: [
+        {
+          _id: false,
+          targetMinutes: { type: Number, required: true, min: 0, max: 1440 },
+          effectiveFrom: { type: String, required: true }
+        }
+      ],
+      default: []
     }
   },
   {
