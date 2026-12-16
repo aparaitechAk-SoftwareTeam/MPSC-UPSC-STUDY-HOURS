@@ -44,6 +44,7 @@ export default function TicketSupportScreen({
   theme,
   isDarkMode = false,
   onBack,
+  onUpgradeToPremium,
   req,
   lang = 'en'
 }) {
@@ -78,6 +79,16 @@ export default function TicketSupportScreen({
   // Delete processing state
   const [deletingTicketId, setDeletingTicketId] = useState(null);
   const [ticketToDelete, setTicketToDelete] = useState(null);
+
+  // Authoritative backend Free vs Premium ticket allowance
+  const [allowance, setAllowance] = useState({
+    freeLimit: 2,
+    ticketsUsed: 0,
+    freeRemaining: 2,
+    isPremium: false,
+    canCreateTicket: true
+  });
+  const [loadingAllowance, setLoadingAllowance] = useState(false);
 
   const C = theme || {
     bg: isDarkMode ? '#0f172a' : '#f7f9fe',
@@ -124,6 +135,56 @@ export default function TicketSupportScreen({
     color: C.ink,
     fontSize: 14
   };
+
+  // Fetch authoritative ticket allowance on mount and when user changes
+  async function fetchTicketAllowance() {
+    if (!req) return;
+    setLoadingAllowance(true);
+    try {
+      const data = await req('/tickets/allowance', 'GET');
+      if (data && typeof data === 'object') {
+        setAllowance({
+          freeLimit: Number(data.freeLimit ?? 2),
+          ticketsUsed: Number(data.ticketsUsed ?? 0),
+          freeRemaining: Math.max(0, Number(data.freeRemaining ?? 0)),
+          isPremium: Boolean(data.isPremium),
+          canCreateTicket: data.canCreateTicket !== false
+        });
+        return;
+      }
+    } catch {
+      // Fallback if /tickets/allowance is not yet deployed on the remote server:
+      // derive UI hint from existing /tickets count so limit is still respected in UI
+      try {
+        const listData = await req('/tickets', 'GET');
+        const list = Array.isArray(listData) ? listData : listData?.tickets || [];
+        const userTickets = user?.id
+          ? list.filter(t => !t.userId || t.userId === user.id)
+          : list;
+        const used = userTickets.length;
+        const isPrem =
+          user?.subscriptionTier === 'premium' ||
+          user?.subscriptionTier === 'pro';
+        const rem = Math.max(0, 2 - used);
+        setAllowance({
+          freeLimit: 2,
+          ticketsUsed: used,
+          freeRemaining: rem,
+          isPremium: isPrem,
+          canCreateTicket: isPrem || rem > 0
+        });
+      } catch {
+        // Keep current allowance if both fail
+      }
+    } finally {
+      setLoadingAllowance(false);
+    }
+  }
+
+  useEffect(() => {
+    fetchTicketAllowance();
+    if (req) fetchMyTickets();
+  }, [user?.id, user?.subscriptionTier]);
 
   // Fetch ticket history when switching to 'list' view
   useEffect(() => {
@@ -198,8 +259,8 @@ export default function TicketSupportScreen({
       setSubject('');
       setMessage('');
 
-      // Refresh ticket list and switch to list tab so user sees their new ticket
-      await fetchMyTickets();
+      // Refresh ticket list & allowance
+      await Promise.all([fetchMyTickets(), fetchTicketAllowance()]);
 
       Alert.alert(
         'Ticket Submitted',
@@ -213,6 +274,36 @@ export default function TicketSupportScreen({
         ]
       );
     } catch (err) {
+      const isPremiumRequired =
+        err?.code === 'PREMIUM_REQUIRED' ||
+        err?.status === 403 ||
+        String(err?.message || '').toLowerCase().includes('upgrade to premium');
+
+      if (isPremiumRequired) {
+        setAllowance((prev) => ({
+          ...prev,
+          freeRemaining: 0,
+          isPremium: false,
+          canCreateTicket: false
+        }));
+        const premMsg =
+          err?.message ||
+          'You have used your 2 free support tickets. Upgrade to Premium to create more tickets.';
+        setSubmitError(premMsg);
+        Alert.alert('Premium Required', premMsg, [
+          ...(onUpgradeToPremium
+            ? [
+                {
+                  text: 'Upgrade to Premium',
+                  onPress: () => onUpgradeToPremium()
+                }
+              ]
+            : []),
+          { text: 'Cancel', style: 'cancel' }
+        ]);
+        return;
+      }
+
       // On failure: Preserve user message so they never lose their inputs
       const errorMsg =
         err.message?.includes('404') || err.message?.includes('status 404')
@@ -490,7 +581,123 @@ export default function TicketSupportScreen({
               </View>
             </View>
 
-            {/* Request Type Selector Card */}
+            {/* Ticket Allowance / Premium Upgrade Banner */}
+            {!loadingAllowance && (
+              allowance.isPremium ? (
+                <View
+                  style={[
+                    card,
+                    {
+                      backgroundColor: C.successSoft || C.soft,
+                      borderColor: C.success || C.blue,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingVertical: 11,
+                      paddingHorizontal: 14
+                    }
+                  ]}
+                >
+                  <Ionicons name="shield-checkmark" size={18} color={C.success || C.blue} />
+                  <Text style={[txt(12, true, C.ink), { flex: 1 }]}>
+                    {t('premiumSupportUnlimited', 'Premium Support Active • Unlimited tickets')}
+                  </Text>
+                </View>
+              ) : allowance.freeRemaining > 0 ? (
+                <View
+                  style={[
+                    card,
+                    {
+                      backgroundColor: C.soft,
+                      borderColor: C.line,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingVertical: 11,
+                      paddingHorizontal: 14
+                    }
+                  ]}
+                >
+                  <Ionicons name="ticket-outline" size={18} color={C.blue} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={txt(12, true, C.ink)}>
+                      {allowance.freeRemaining} of {allowance.freeLimit} free support {allowance.freeRemaining === 1 ? 'ticket' : 'tickets'} remaining
+                    </Text>
+                    <Text style={[txt(11, false, C.muted), { marginTop: 2 }]}>
+                      Lifetime free allowance. Premium unlocks unlimited support tickets.
+                    </Text>
+                  </View>
+                </View>
+              ) : (
+                <View
+                  style={[
+                    card,
+                    {
+                      backgroundColor: C.warningSoft || C.soft,
+                      borderColor: C.warning || C.blue,
+                      padding: 15
+                    }
+                  ]}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                    <Ionicons name="lock-closed" size={18} color={C.warning || C.blue} />
+                    <Text style={txt(14, true, C.ink)}>
+                      {t('premiumRequiredTitle', 'Premium Required for More Tickets')}
+                    </Text>
+                  </View>
+                  <Text style={[txt(12, false, C.muted), { lineHeight: 18, marginBottom: 12 }]}>
+                    You have used your 2 free support tickets. Upgrade to Premium to create more tickets.
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                    {Boolean(onUpgradeToPremium) && (
+                      <TouchableOpacity
+                        onPress={() => onUpgradeToPremium()}
+                        activeOpacity={0.85}
+                        style={{
+                          flex: 1,
+                          minWidth: 160,
+                          backgroundColor: C.blue,
+                          borderRadius: 11,
+                          paddingVertical: 11,
+                          paddingHorizontal: 14,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 6
+                        }}
+                      >
+                        <Ionicons name="sparkles" size={15} color="#ffffff" />
+                        <Text style={txt(13, true, '#ffffff')}>
+                          {t('upgradeToPremiumBtn', 'Upgrade to Premium')}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity
+                      onPress={() => setActiveSubTab('list')}
+                      activeOpacity={0.85}
+                      style={{
+                        backgroundColor: C.card,
+                        borderWidth: 1,
+                        borderColor: C.line,
+                        borderRadius: 11,
+                        paddingVertical: 11,
+                        paddingHorizontal: 14,
+                        alignItems: 'center',
+                        justifyContent: 'center'
+                      }}
+                    >
+                      <Text style={txt(13, true, C.ink)}>
+                        {t('viewMyTickets', 'View My Tickets')}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              )
+            )}
+
+            {/* Request Type Selector & Ticket Form (hidden when free limit reached) */}
+            {(allowance.isPremium || allowance.freeRemaining > 0) && (
+              <>
             <View style={card}>
               <Text style={txt(14, true, C.ink)}>Select Request Type</Text>
               <Text style={[txt(12, false, C.muted), { marginTop: 2, marginBottom: 12 }]}>
@@ -674,6 +881,8 @@ export default function TicketSupportScreen({
                 )}
               </TouchableOpacity>
             </View>
+              </>
+            )}
 
             {/* Direct Email Support Alternative */}
             <View style={[card, { paddingVertical: 14 }]}>

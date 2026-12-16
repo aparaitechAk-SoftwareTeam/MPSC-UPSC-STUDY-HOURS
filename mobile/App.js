@@ -1521,7 +1521,11 @@ function MainApp() {
       d = { error: r.ok ? text : (r.status === 404 ? 'Resource not found' : `HTTP ${r.status}`) };
     }
     if (!r.ok) {
-      throw Error(d.error || (r.status === 404 ? 'Resource not found' : `Request failed with status ${r.status}`));
+      const err = new Error(d.error || d.message || (r.status === 404 ? 'Resource not found' : `Request failed with status ${r.status}`));
+      err.status = r.status;
+      if (d.code) err.code = d.code;
+      err.data = d;
+      throw err;
     }
     return d;
   }
@@ -6189,6 +6193,7 @@ function MainApp() {
                 theme={C}
                 isDarkMode={isDark}
                 onBack={() => setTab('Dashboard')}
+                onUpgradeToPremium={() => handleTabChange('Premium')}
                 req={req}
                 lang={lang}
               />

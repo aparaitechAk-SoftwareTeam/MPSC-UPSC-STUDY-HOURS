@@ -1832,6 +1832,71 @@ app.post('/api/mitra/chat', async (req, res) => {
 // -------------------------------------------------------------
 // Support Tickets Routes (Student)
 // -------------------------------------------------------------
+const subscriptionResolver = require('./services/subscriptionResolver');
+const FREE_TICKET_LIMIT = 2;
+
+async function getStudentTicketAllowance(userId, role) {
+    if (role === 'admin') {
+        return {
+            freeLimit: FREE_TICKET_LIMIT,
+            ticketsUsed: 0,
+            freeRemaining: FREE_TICKET_LIMIT,
+            isPremium: true,
+            canCreateTicket: true
+        };
+    }
+
+    let isPremium = false;
+    try {
+        const sub = await subscriptionResolver.resolveUserSubscription(userId);
+        isPremium = Boolean(sub && sub.hasAccess);
+    } catch {
+        isPremium = false;
+    }
+
+    const ticketsUsed = await withDb(
+        async () => {
+            const [existingCount, userDoc] = await Promise.all([
+                Ticket.countDocuments({ userId }),
+                User.findOne({ id: userId }, 'ticketsCreatedCount').lean()
+            ]);
+            const recordedCount = Number(userDoc?.ticketsCreatedCount || 0);
+            const effective = Math.max(existingCount, recordedCount);
+            if (effective > recordedCount && userDoc) {
+                await User.updateOne(
+                    { id: userId, $or: [{ ticketsCreatedCount: { $exists: false } }, { ticketsCreatedCount: { $lt: effective } }] },
+                    { $set: { ticketsCreatedCount: effective } }
+                ).catch(() => {});
+            }
+            return effective;
+        },
+        () => {
+            const db = readJsonDb();
+            const existingCount = (db.tickets || []).filter(t => t.userId === userId).length;
+            const jUser = (db.users || []).find(u => u.id === userId);
+            return Math.max(existingCount, Number(jUser?.ticketsCreatedCount || 0));
+        }
+    );
+
+    const freeRemaining = Math.max(0, FREE_TICKET_LIMIT - ticketsUsed);
+    return {
+        freeLimit: FREE_TICKET_LIMIT,
+        ticketsUsed,
+        freeRemaining,
+        isPremium,
+        canCreateTicket: isPremium || ticketsUsed < FREE_TICKET_LIMIT
+    };
+}
+
+app.get('/api/tickets/allowance', auth(), async (req, res) => {
+    try {
+        const allowance = await getStudentTicketAllowance(req.user.id, req.user.role);
+        res.json(allowance);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to check ticket allowance' });
+    }
+});
+
 app.get('/api/tickets', auth(), async (req, res) => {
     try {
         const tickets = await withDb(
@@ -1847,15 +1912,102 @@ app.get('/api/tickets', auth(), async (req, res) => {
 });
 
 app.post('/api/tickets', auth(), async (req, res) => {
+    let reservedFreeSlot = false;
+    let isPremiumStudent = false;
     try {
         const rawType = req.body?.type || req.body?.category || 'General';
         const { subject, message } = req.body || {};
         if (!rawType || !message || !String(message).trim()) {
             return res.status(400).json({ error: 'Category and message are required' });
         }
+
+        if (req.user.role !== 'admin') {
+            let sub = null;
+            try {
+                sub = await subscriptionResolver.resolveUserSubscription(req.user.id);
+            } catch {
+                sub = null;
+            }
+            isPremiumStudent = Boolean(sub && sub.hasAccess);
+
+            if (!isPremiumStudent) {
+                const allowed = await withDb(
+                    async () => {
+                        const existingCount = await Ticket.countDocuments({ userId: req.user.id });
+                        if (existingCount >= FREE_TICKET_LIMIT) {
+                            await User.updateOne(
+                                { id: req.user.id, $or: [{ ticketsCreatedCount: { $exists: false } }, { ticketsCreatedCount: { $lt: existingCount } }] },
+                                { $set: { ticketsCreatedCount: existingCount } }
+                            ).catch(() => {});
+                            return false;
+                        }
+                        if (existingCount > 0) {
+                            await User.updateOne(
+                                { id: req.user.id, $or: [{ ticketsCreatedCount: { $exists: false } }, { ticketsCreatedCount: { $lt: existingCount } }] },
+                                { $set: { ticketsCreatedCount: existingCount } }
+                            ).catch(() => {});
+                        }
+                        const reserved = await User.findOneAndUpdate(
+                            {
+                                id: req.user.id,
+                                $or: [
+                                    { ticketsCreatedCount: { $exists: false } },
+                                    { ticketsCreatedCount: { $lt: FREE_TICKET_LIMIT } }
+                                ]
+                            },
+                            { $inc: { ticketsCreatedCount: 1 } },
+                            { returnDocument: 'after' }
+                        ).lean();
+                        return Boolean(reserved);
+                    },
+                    () => {
+                        const db = readJsonDb();
+                        const existingCount = (db.tickets || []).filter(t => t.userId === req.user.id).length;
+                        const jUser = (db.users || []).find(u => u.id === req.user.id);
+                        const used = Math.max(existingCount, Number(jUser?.ticketsCreatedCount || 0));
+                        if (used >= FREE_TICKET_LIMIT) return false;
+                        if (jUser) {
+                            jUser.ticketsCreatedCount = used + 1;
+                            writeJsonDb(db);
+                        }
+                        return true;
+                    }
+                );
+
+                if (!allowed) {
+                    return res.status(403).json({
+                        success: false,
+                        code: 'PREMIUM_REQUIRED',
+                        error: 'You have used all 2 free support tickets. Upgrade to Premium to create more tickets.',
+                        freeLimit: FREE_TICKET_LIMIT,
+                        freeRemaining: 0
+                    });
+                }
+                reservedFreeSlot = true;
+            } else {
+                // Premium student: keep lifetime counter accurate for future expiry checks
+                await withDb(
+                    async () => {
+                        await User.updateOne(
+                            { id: req.user.id },
+                            { $inc: { ticketsCreatedCount: 1 } }
+                        ).catch(() => {});
+                    },
+                    () => {
+                        const db = readJsonDb();
+                        const jUser = (db.users || []).find(u => u.id === req.user.id);
+                        if (jUser) {
+                            jUser.ticketsCreatedCount = Number(jUser.ticketsCreatedCount || 0) + 1;
+                            writeJsonDb(db);
+                        }
+                    }
+                );
+            }
+        }
+
         const now = new Date().toISOString();
         const obj = {
-            id: Date.now().toString(),
+            id: `${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
             userId: req.user.id,
             type: rawType,
             subject: (subject && String(subject).trim()) ? String(subject).trim() : `${rawType} Request`,
@@ -1884,6 +2036,9 @@ app.post('/api/tickets', auth(), async (req, res) => {
         );
         res.status(201).json(created);
     } catch (err) {
+        if (reservedFreeSlot) {
+            await User.updateOne({ id: req.user.id, ticketsCreatedCount: { $gt: 0 } }, { $inc: { ticketsCreatedCount: -1 } }).catch(() => {});
+        }
         res.status(500).json({ error: 'Failed to create ticket' });
     }
 });
