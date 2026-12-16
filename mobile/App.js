@@ -1051,6 +1051,7 @@ function MainApp() {
 
   // Profile, Notification, and Analytics Range State
   const [profileOpen, setProfileOpen] = useState(false);
+  const [ticketFromProfile, setTicketFromProfile] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [remindersOpen, setRemindersOpen] = useState(false);
   const [analyticsRange, setAnalyticsRange] = useState('7');
@@ -5430,6 +5431,7 @@ function MainApp() {
                 setSettingsOpen(false);
                 setRemindersOpen(false);
                 setNotifOpen(false);
+                setTicketFromProfile(targetTab === 'Ticket Support' || targetTab === 'Support');
                 handleTabChange(targetTab);
                 refresh();
               }}
@@ -5463,7 +5465,15 @@ function MainApp() {
               user={user}
               theme={C}
               isDarkMode={isDark}
-              onBack={() => setTab('Dashboard')}
+              onBack={() => {
+                if (ticketFromProfile) {
+                  setTicketFromProfile(false);
+                  setTab('Dashboard');
+                  setProfileOpen(true);
+                } else {
+                  setTab('Dashboard');
+                }
+              }}
               req={req}
               lang={lang}
             />
@@ -5671,7 +5681,7 @@ function MainApp() {
           </Modal>
         )}
 
-        {/* Bottom Tab Bar: 4 tabs: Dashboard, Timer, Syllabus, Ticket Support */}
+        {/* Bottom Tab Bar: 5 tabs: Dashboard, Timer, Syllabus, Analytics, Premium */}
         {!focusMode && !profileOpen && !settingsOpen && !remindersOpen && !notifOpen && (
           <View
             style={{
@@ -5696,17 +5706,17 @@ function MainApp() {
               ['Dashboard', 'home-outline'],
               ['Timer', 'stopwatch-outline'],
               ['Syllabus', 'book-outline'],
-              ['Premium', 'sparkles-outline'],
-              ['Ticket Support', 'headset-outline']
+              ['Analytics', 'analytics-outline'],
+              ['Premium', 'sparkles-outline']
             ].map(([tName, ic]) => {
               const active = tab === tName || (tName === 'Premium' && tab === 'Pro');
               const tabKey = {
                 Dashboard: 'dashboard',
                 Timer: 'timer',
                 Syllabus: 'syllabus',
+                Analytics: 'analytics',
                 Premium: 'premium',
-                Pro: 'premium',
-                'Ticket Support': 'ticketSupport'
+                Pro: 'premium'
               }[tName] || tName.toLowerCase();
 
               return (
@@ -5714,6 +5724,7 @@ function MainApp() {
                   key={tName}
                   onPress={() => {
                     setProfileOpen(false);
+                    setTicketFromProfile(false);
                     setSettingsOpen(false);
                     setRemindersOpen(false);
                     setNotifOpen(false);

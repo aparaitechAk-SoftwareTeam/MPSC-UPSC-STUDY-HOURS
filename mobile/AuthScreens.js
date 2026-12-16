@@ -364,13 +364,14 @@ export default function AuthScreens({
     setLocalError("");
     setNoticeMsg("");
     try {
+      const resolvedMethod = String(target || "").includes("@") ? "email" : method;
       const res = await smartApiFetch("/auth/send-otp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target,
           type,
-          method,
+          method: resolvedMethod,
         }),
       });
       const data = await safeParseResponse(res);
@@ -379,7 +380,7 @@ export default function AuthScreens({
       setTimerSeconds(30);
       setCanResend(false);
       setOtp("");
-      const deliveryNote = data.message || `Verification code sent to your ${method === "mobile" ? "mobile" : "email inbox"}. Please check your inbox and spam folder.`;
+      const deliveryNote = data.message || `Verification code sent to your ${resolvedMethod === "mobile" ? "mobile" : "email inbox"}. Please check your inbox and spam folder.`;
       setNoticeMsg(deliveryNote);
       return data;
     } catch (e) {

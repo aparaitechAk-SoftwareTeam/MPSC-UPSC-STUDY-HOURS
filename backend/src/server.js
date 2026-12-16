@@ -228,35 +228,70 @@ setInterval(() => {
 
 // Configure Nodemailer SMTP Transport
 let realTransporter = null;
+let fallbackStartTlsTransporter = null;
 if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+  const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
+  const smtpPort = Number(process.env.SMTP_PORT) || 587;
+  const smtpSecure = process.env.SMTP_SECURE === 'true' || smtpPort === 465;
+
   realTransporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: Number(process.env.SMTP_PORT) || 587,
-    secure: process.env.SMTP_SECURE === 'true' || process.env.SMTP_PORT === '465',
+    host: smtpHost,
+    port: smtpPort,
+    secure: smtpSecure,
     auth: {
       user: process.env.SMTP_USER,
       pass: process.env.SMTP_PASS,
     },
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
     tls: { rejectUnauthorized: false }
   });
+
+  if (smtpPort === 465) {
+    fallbackStartTlsTransporter = nodemailer.createTransport({
+      host: smtpHost,
+      port: 587,
+      secure: false,
+      auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+      },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      tls: { rejectUnauthorized: false }
+    });
+  }
 }
 
 async function sendRealEmail(to, subject, html) {
   if (!realTransporter) {
-    console.log(`[EMAIL DISPATCH - SIMULATED] To: ${to} | Subject: ${subject}`);
-    return { sent: true, simulated: true };
+    console.error(`[EMAIL DISPATCH - UNCONFIGURED] Missing SMTP_USER or SMTP_PASS for ${to}`);
+    return { sent: false, error: 'Email service is not configured on the server.' };
   }
+  const mailOptions = {
+    from: process.env.SMTP_FROM || `"Abhyas Tracker" <${process.env.SMTP_USER}>`,
+    to,
+    subject,
+    html
+  };
   try {
-    const info = await realTransporter.sendMail({
-      from: process.env.SMTP_FROM || `"Abhyas Tracker" <${process.env.SMTP_USER}>`,
-      to,
-      subject,
-      html
-    });
+    const info = await realTransporter.sendMail(mailOptions);
     console.log(`[EMAIL DISPATCH - SUCCESS] Sent to: ${to} | MsgId: ${info.messageId}`);
     return { sent: true, messageId: info.messageId };
   } catch (err) {
-    console.error(`[EMAIL DISPATCH - ERROR] Failed to send to ${to}:`, err.message);
+    console.error(`[EMAIL DISPATCH - ERROR] Primary SMTP failed for ${to}:`, err.message);
+    if (fallbackStartTlsTransporter) {
+      try {
+        const info = await fallbackStartTlsTransporter.sendMail(mailOptions);
+        console.log(`[EMAIL DISPATCH - FALLBACK SUCCESS] Sent to: ${to} | MsgId: ${info.messageId}`);
+        return { sent: true, messageId: info.messageId };
+      } catch (fallbackErr) {
+        console.error(`[EMAIL DISPATCH - FALLBACK ERROR] Failed for ${to}:`, fallbackErr.message);
+        return { sent: false, error: fallbackErr.message };
+      }
+    }
     return { sent: false, error: err.message };
   }
 }
@@ -505,9 +540,24 @@ app.post('/api/auth/send-otp', otpRateLimiter, async (req, res) => {
     </div>
   `;
 
-  if (recipientEmail.includes('@')) {
-    sendRealEmail(recipientEmail, `Your Abhyas Verification Code: ${code}`, emailHtml)
-      .catch(err => console.error('[EMAIL DISPATCH ERROR]', err.message));
+  if (!recipientEmail.includes('@')) {
+    deleteOtpRecord(canonicalKey);
+    return res.status(400).json({
+      error: 'Please enter a valid email address so we can send your verification code.'
+    });
+  }
+
+  const emailResult = await sendRealEmail(
+    recipientEmail,
+    `Your Abhyas Verification Code: ${code}`,
+    emailHtml
+  );
+
+  if (!emailResult.sent) {
+    deleteOtpRecord(canonicalKey);
+    return res.status(502).json({
+      error: 'Unable to send verification email right now. Please try again in a moment.'
+    });
   }
 
   res.json({

@@ -31,6 +31,14 @@ const getConfiguredEnvApi = () => {
   return '';
 };
 
+const getConfiguredLocalFallbackApi = () => {
+  const raw = process.env.EXPO_PUBLIC_LOCAL_FALLBACK_API;
+  if (raw && typeof raw === 'string' && raw.trim()) {
+    return normalizeApiBase(raw);
+  }
+  return '';
+};
+
 // Immediately restore saved server URL from local storage (ignore local LAN/loopback overrides in production APK)
 AsyncStorage.getItem('@abhyas_custom_api_base').then((saved) => {
   if (saved && saved.trim()) {
@@ -82,8 +90,12 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 export const getCandidateApiUrls = () => {
   const candidates = [];
   const envApi = getConfiguredEnvApi();
+  const localFallbackApi = getConfiguredLocalFallbackApi();
 
   if (isProductionRuntime) {
+    if (isProductionNative && localFallbackApi) {
+      candidates.push(localFallbackApi);
+    }
     if (customApiBase && !isLocalOrLanUrl(customApiBase)) {
       candidates.push(customApiBase);
     }
@@ -151,10 +163,14 @@ export const getCandidateApiUrls = () => {
  */
 export const getApiBase = () => {
   const envApi = getConfiguredEnvApi();
+  const localFallbackApi = getConfiguredLocalFallbackApi();
 
   if (isProductionRuntime) {
+    if (cachedApiBase && (!isLocalOrLanUrl(cachedApiBase) || (isProductionNative && cachedApiBase === localFallbackApi))) {
+      return cachedApiBase;
+    }
+    if (isProductionNative && localFallbackApi) return localFallbackApi;
     if (customApiBase && !isLocalOrLanUrl(customApiBase)) return customApiBase;
-    if (cachedApiBase && !isLocalOrLanUrl(cachedApiBase)) return cachedApiBase;
     if (envApi && !isLocalOrLanUrl(envApi)) return envApi;
     return PRODUCTION_CLOUD_API;
   }
@@ -224,13 +240,14 @@ export async function smartApiFetch(route, options = {}) {
   ];
 
   let lastError = null;
+  let lastUnmountedRouteResponse = null;
 
   for (let i = 0; i < candidates.length; i++) {
     const base = candidates[i];
     const fullUrl = base + path;
 
     const isCloud = base.startsWith('https://') || base.includes('onrender.com');
-    const defaultTimeout = isCloud ? 15000 : (candidates.length > 1 && i < candidates.length - 1 ? 2000 : 4000);
+    const defaultTimeout = isCloud ? 15000 : (candidates.length > 1 && i < candidates.length - 1 ? 1500 : 3000);
     const timeoutMs = options.timeout || defaultTimeout;
 
     const controller = new AbortController();
@@ -245,8 +262,16 @@ export async function smartApiFetch(route, options = {}) {
       const res = await fetch(fullUrl, mergedOptions);
       clearTimeout(timeoutId);
 
-      // Only fail over on transient gateway errors (502/503/504) if there are other candidates left.
-      // Never fail over on 4xx (such as 404 route not found) so route errors surface accurately.
+      // Fail over on unmounted remote routes when another backend candidate exists
+      if (res.status === 404 && i < candidates.length - 1) {
+        const preview = await res.clone().text().catch(() => '');
+        if (preview.includes('API endpoint not found')) {
+          lastUnmountedRouteResponse = res;
+          continue;
+        }
+      }
+
+      // Fail over on transient gateway / upstream delivery errors (502/503/504) if there are other candidates left.
       const isGatewayError = res.status === 502 || res.status === 503 || res.status === 504;
       if (isGatewayError && i < candidates.length - 1) {
         console.warn(`[smartApiFetch] ${base}${path} returned ${res.status}, trying next candidate...`);
@@ -270,6 +295,10 @@ export async function smartApiFetch(route, options = {}) {
       }
       continue;
     }
+  }
+
+  if (lastUnmountedRouteResponse) {
+    return lastUnmountedRouteResponse;
   }
 
   if (lastError && (lastError.name === 'AbortError' || String(lastError.message).toLowerCase().includes('abort'))) {

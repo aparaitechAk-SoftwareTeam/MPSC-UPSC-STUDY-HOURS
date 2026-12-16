@@ -389,9 +389,29 @@ export default function TicketSupportScreen({
               alignItems: 'center'
             }}
           >
-            <Text style={{ fontSize: 23, fontWeight: '700', color: C.ink }}>
-              {t('ticketSupport', 'Ticket Support')}
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 }}>
+              {typeof onBack === 'function' && (
+                <TouchableOpacity
+                  onPress={onBack}
+                  accessibilityLabel="Go back"
+                  activeOpacity={0.7}
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 10,
+                    backgroundColor: C.soft,
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    marginRight: 10
+                  }}
+                >
+                  <Ionicons name="arrow-back" size={20} color={C.ink} />
+                </TouchableOpacity>
+              )}
+              <Text style={{ fontSize: 23, fontWeight: '700', color: C.ink }}>
+                {t('ticketSupport', 'Ticket Support')}
+              </Text>
+            </View>
             <View
               style={{
                 width: 38,
