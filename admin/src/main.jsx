@@ -27,7 +27,7 @@ function App() {
   const [checking, setChecking] = useState(() => !!localStorage.getItem('abhyas_admin_token'));
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [data, setData] = useState({ overview: null, users: [], subjects: [], sessions: [] });
+  const [data, setData] = useState({ overview: null, users: [], subjects: [], sessions: [], plans: [] });
   const [form, setForm] = useState({ name: '', paper: 'GS Paper II', topics: 40, title: '', message: '' });
 
   // Destination screen filters and student inspector
@@ -71,7 +71,15 @@ function App() {
           })
         )
       );
-      setData({ overview, users, subjects, sessions });
+      const plans = await fetch(API + '/admin/plans', {
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + currentToken,
+        },
+      })
+        .then(async (r) => (r.ok ? r.json() : []))
+        .catch(() => []);
+      setData({ overview, users, subjects, sessions, plans: Array.isArray(plans) ? plans : [] });
       if (me?.user) initProfileFromUser(me.user);
     } catch (e) {
       setError(e.message);
@@ -145,7 +153,7 @@ function App() {
     try { window.dispatchEvent(new Event('abhyas:notifications_updated')); } catch {}
     signOutProfile();
     setToken('');
-    setData({ overview: null, users: [], subjects: [], sessions: [] });
+    setData({ overview: null, users: [], subjects: [], sessions: [], plans: [] });
     setError('');
     toast.success('Signed out');
   }
