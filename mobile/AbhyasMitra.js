@@ -772,6 +772,9 @@ export default function AbhyasMitra({
     mitraBubble: chatbotDark ? '#253440' : '#FFFFFF',
     mitraBubbleBorder: chatbotDark ? '#354956' : '#E1E9ED',
     mitraText: chatbotDark ? '#E8F0F3' : '#243746',
+    botAvatarBg: chatbotDark ? '#1B3A39' : '#E6F4F2',
+    botAvatarBorder: chatbotDark ? '#55B8A8' : '#55A69E',
+    botAvatarIcon: chatbotDark ? '#55B8A8' : '#247C78',
     muted: chatbotDark ? '#A2B2BC' : '#718391',
     chipBg: chatbotDark ? '#1D2A35' : '#FFFFFF',
     chipBorder: chatbotDark ? '#354956' : '#D5E0E6',
@@ -824,9 +827,9 @@ export default function AbhyasMitra({
                   <Ionicons name="chevron-back" size={22} color={colors.backBtnColor} />
                 </TouchableOpacity>
 
-                <View style={[styles.avatarWrapper, { backgroundColor: '#1E3A8A', borderColor: '#38BDF8' }]}>
+                <View style={[styles.avatarWrapper, { backgroundColor: colors.sendBg, borderColor: colors.userBubbleBorder }]}>
                   <Ionicons name="school" size={19} color="#FFFFFF" />
-                  <View style={styles.avatarOnlineDot} />
+                  <View style={[styles.avatarOnlineDot, { borderColor: colors.sendBg }]} />
                 </View>
 
                 <View style={styles.titleContainer}>
@@ -910,8 +913,8 @@ export default function AbhyasMitra({
                     ]}
                   >
                     {!isUser && (
-                      <View style={[styles.botAvatarMini, { backgroundColor: chatbotDark ? '#1E293B' : '#EFF6FF', borderColor: chatbotDark ? '#334155' : '#DBEAFE' }]}>
-                        <Ionicons name="school" size={13} color={chatbotDark ? '#93C5FD' : '#2563EB'} />
+                      <View style={[styles.botAvatarMini, { backgroundColor: colors.botAvatarBg, borderColor: colors.botAvatarBorder }]}>
+                        <Ionicons name="school" size={13} color={colors.botAvatarIcon} />
                       </View>
                     )}
 
@@ -1115,11 +1118,11 @@ export default function AbhyasMitra({
 
               {loading && (
                 <View style={[styles.messageRow, { justifyContent: 'flex-start' }]}>
-                  <View style={[styles.botAvatarMini, { backgroundColor: chatbotDark ? '#1E293B' : '#EFF6FF', borderColor: chatbotDark ? '#334155' : '#DBEAFE' }]}>
-                    <Ionicons name="school" size={13} color={chatbotDark ? '#93C5FD' : '#2563EB'} />
+                  <View style={[styles.botAvatarMini, { backgroundColor: colors.botAvatarBg, borderColor: colors.botAvatarBorder }]}>
+                    <Ionicons name="school" size={13} color={colors.botAvatarIcon} />
                   </View>
                   <View style={[styles.bubble, { backgroundColor: colors.mitraBubble, borderColor: colors.mitraBubbleBorder, paddingVertical: 12 }]}>
-                    <ActivityIndicator size="small" color="#2563EB" />
+                    <ActivityIndicator size="small" color={colors.sendBg} />
                   </View>
                 </View>
               )}
@@ -2132,8 +2135,8 @@ const styles = StyleSheet.create({
     width: 66,
     height: 66,
     borderRadius: 33,
-    backgroundColor: 'rgba(59, 130, 246, 0.35)',
-    shadowColor: '#3B82F6',
+    backgroundColor: 'rgba(36, 124, 120, 0.32)',
+    shadowColor: '#247C78',
     shadowOffset: { width: 0, height: 0 },
     shadowOpacity: 0.8,
     shadowRadius: 12
@@ -2142,11 +2145,11 @@ const styles = StyleSheet.create({
     width: 58,
     height: 58,
     borderRadius: 29,
-    backgroundColor: '#0B1736',
+    backgroundColor: '#247C78',
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 2,
-    borderColor: '#38BDF8',
+    borderColor: '#55A69E',
     overflow: 'hidden',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 4 },
@@ -2204,11 +2207,11 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: '#1E3A8A',
+    backgroundColor: '#247C78',
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1.5,
-    borderColor: '#38BDF8'
+    borderColor: '#55A69E'
   },
   avatarOnlineDot: {
     position: 'absolute',
@@ -2219,7 +2222,7 @@ const styles = StyleSheet.create({
     borderRadius: 5,
     backgroundColor: '#22C55E',
     borderWidth: 1.5,
-    borderColor: '#0B1736'
+    borderColor: '#247C78'
   },
   titleContainer: {
     flex: 1,
@@ -2425,7 +2428,7 @@ const styles = StyleSheet.create({
     borderRadius: 13,
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: '#38BDF8',
+    borderColor: '#55A69E',
     marginTop: 2,
     justifyContent: 'center',
     alignItems: 'center'
