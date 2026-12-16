@@ -32,6 +32,7 @@ import ProSubscriptionScreen from './ProSubscriptionScreen';
 import AnalyticsScreen from './AnalyticsScreen';
 import AbhyasMitra from './AbhyasMitra';
 import {
+  getLocalDateString,
   calculateTodayStudyStats,
   calculateForestGrowth,
   DAILY_GOAL_SECONDS,
@@ -143,16 +144,16 @@ const txt = (size = 14, bold = false, color = C.ink) => ({
   color
 });
 
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => getLocalDateString(new Date());
 const yesterday = () => {
   const d = new Date();
   d.setDate(d.getDate() - 1);
-  return d.toISOString().slice(0, 10);
+  return getLocalDateString(d);
 };
 const tomorrow = () => {
   const d = new Date();
   d.setDate(d.getDate() + 1);
-  return d.toISOString().slice(0, 10);
+  return getLocalDateString(d);
 };
 
 const formatDateDMY = (dateInput = new Date()) => {
@@ -343,10 +344,10 @@ const getNext7Days = (lang = 'en') => {
   const currentMMap = monthMap[lang] || monthMap.en;
 
   for (let i = 0; i < 7; i++) {
-    const d = new Date();
+    const d = new Date(curr);
     d.setDate(curr.getDate() + i);
     days.push({
-      dateStr: d.toISOString().slice(0, 10),
+      dateStr: getLocalDateString(d),
       dayName: currentWMap[d.getDay()],
       dayNum: d.getDate(),
       month: currentMMap[d.getMonth()],
@@ -1011,7 +1012,7 @@ function MainApp() {
     }
     return false;
   });
-  const [selected, setSelected] = useState('polity');
+  const [selected, setSelected] = useState('upsc-polity');
   const [sessionTopicTitle, setSessionTopicTitle] = useState('Chapter 7: Fundamental Rights');
   const [mode, setMode] = useState('Pomodoro');
   const [customMinutes, setCustomMinutes] = useState(30);
@@ -1028,11 +1029,25 @@ function MainApp() {
   const interval = useRef(null);
   const appStateRef = useRef(AppState.currentState);
   const savingSession = useRef(false);
+  const [isSavingSession, setIsSavingSession] = useState(false);
   const activeStartedAt = useRef(null);
   const elapsedBase = useRef(0);
+  const elapsedRef = useRef(0);
+  const sessionClientIdRef = useRef(null);
   const autoSaveTriggered = useRef(false);
   const nativePinningActive = useRef(false);
   const pinningPromptAttempted = useRef(false);
+
+  useEffect(() => {
+    elapsedRef.current = elapsed;
+  }, [elapsed]);
+
+  useEffect(() => {
+    if (running && activeStartedAt.current === null) {
+      elapsedBase.current = Number(elapsed) || 0;
+      activeStartedAt.current = Date.now();
+    }
+  }, []);
 
   // Profile, Notification, and Analytics Range State
   const [profileOpen, setProfileOpen] = useState(false);
@@ -1089,7 +1104,7 @@ function MainApp() {
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
-      const dateStr = d.toISOString().split('T')[0];
+      const dateStr = getLocalDateString(d);
       const month = d.toLocaleDateString('en-US', { month: 'short' });
       const dayNum = d.getDate();
       const weekday = d.toLocaleDateString('en-US', { weekday: 'short' });
@@ -1346,7 +1361,7 @@ function MainApp() {
 
   const handleTabChange = (nextTab) => {
     if (deepZenSessionActive && nextTab !== 'Timer') {
-      Alert.alert(
+      appAlert(
         'Deep Zen Active',
         'You cannot switch to another screen while a Deep Zen session is active. Return to the Timer and finish or reset the session.'
       );
@@ -1467,36 +1482,43 @@ function MainApp() {
     });
     let d = {};
     const text = await r.text();
+    const isHtml = typeof text === 'string' && (text.trim().startsWith('<') || text.trim().startsWith('<!DOCTYPE'));
+    if (!r.ok) {
+      if (!isHtml) {
+        try { d = JSON.parse(text); } catch {}
+      }
+      throw Error(d.error || (r.status === 404 ? 'Resource not found' : `Request failed with status ${r.status}`));
+    }
+    if (isHtml) {
+      throw Error('Invalid server response format');
+    }
     try {
       d = text ? JSON.parse(text) : {};
     } catch {
-      d = { error: r.ok ? text : (r.status === 404 ? 'Resource not found' : `HTTP ${r.status}`) };
-    }
-    if (!r.ok) {
-      throw Error(d.error || (r.status === 404 ? 'Resource not found' : `Request failed with status ${r.status}`));
+      d = {};
     }
     return d;
   }
 
   async function refresh(t = token) {
-    if (!t) return;
+    if (!t) return false;
     try {
       const [s, h, p, n, a, tp, prem] = await Promise.all([
-        req('/subjects', 'GET', null, t).catch(() => []),
-        req('/sessions', 'GET', null, t).catch(() => []),
-        req('/plan', 'GET', null, t).catch(() => []),
-        req('/notifications', 'GET', null, t).catch(() => []),
-        req('/analytics', 'GET', null, t).catch(() => ({})),
-        req('/topic-progress', 'GET', null, t).catch(() => []),
+        req('/subjects', 'GET', null, t).catch(() => null),
+        req('/sessions', 'GET', null, t).catch(() => null),
+        req('/plan', 'GET', null, t).catch(() => null),
+        req('/notifications', 'GET', null, t).catch(() => null),
+        req('/analytics', 'GET', null, t).catch(() => null),
+        req('/topic-progress', 'GET', null, t).catch(() => null),
         req('/premium/status', 'GET', null, t).catch(() => null)
       ]);
-      const validSubjects = Array.isArray(s) && s.length > 0 ? s.filter(x => x && x.id && (String(x.id).startsWith('upsc-') || String(x.id).startsWith('mpsc-'))) : [];
+      const validSubjects = Array.isArray(s) && s.length > 0 ? s.filter(x => x && x.id && x.name) : [];
       setSubjects(validSubjects.length > 0 ? validSubjects : DEFAULT_SYLLABUS_SUBJECTS);
-      setSessions(Array.isArray(h) ? h : []);
-      setPlans(Array.isArray(p) ? p : []);
-      setNotes(Array.isArray(n) ? n : []);
-      setAnalytics(a && typeof a === 'object' ? a : {});
-      setTopicProgress(Array.isArray(tp) ? tp : []);
+      if (Array.isArray(h)) setSessions(h);
+      if (Array.isArray(p)) setPlans(p);
+      if (Array.isArray(n)) setNotes(n);
+      if (a && typeof a === 'object') setAnalytics(a);
+      if (Array.isArray(tp)) setTopicProgress(tp);
 
       if (prem && typeof prem === 'object') {
         setUser((prev) => {
@@ -1512,8 +1534,10 @@ function MainApp() {
           };
         });
       }
+      return Array.isArray(h);
     } catch (e) {
       console.warn('[Data refresh failed]', e.message);
+      return false;
     }
   }
 
@@ -1551,7 +1575,7 @@ function MainApp() {
                 body: JSON.stringify({ email: 'student@abhyas.local', password: 'Student123!' }),
                 timeout: 2500
               });
-              const d = await res.json();
+              const d = await res.json().catch(() => ({}));
               if (d.token) {
                 activeToken = d.token;
                 await AsyncStorage.setItem('abhyasToken', d.token);
@@ -1644,7 +1668,7 @@ function MainApp() {
           nativePinningActive.current = false;
           console.warn('Deep Zen screen pinning failed:', error);
 
-          Alert.alert(
+          appAlert(
             'Screen pinning unavailable',
             'Android could not start screen pinning. Strict app-switch prevention is not guaranteed on this device.'
           );
@@ -1670,7 +1694,7 @@ function MainApp() {
     let mounted = true;
 
     const shouldKeepLocked = () =>
-      deepZenLocked && (running || elapsed > 0);
+      deepZenLocked && (running || elapsedRef.current > 0);
 
     const subscription = AppState.addEventListener(
       'change',
@@ -1729,7 +1753,7 @@ function MainApp() {
       mounted = false;
       subscription.remove();
     };
-  }, [deepZenLocked, running, elapsed]);
+  }, [deepZenLocked, running]);
 
   // Track when a student leaves Abhyas during an active Deep Zen session.
   useEffect(() => {
@@ -1743,8 +1767,22 @@ function MainApp() {
         const previousState = appStateRef.current;
         appStateRef.current = nextState;
 
+        const effectiveCustom = Math.min(720, Math.max(1, Number(customMinutes) || 30));
+        const limitSec =
+          mode === 'Pomodoro'
+            ? 25 * 60
+            : mode === 'Custom'
+              ? effectiveCustom * 60
+              : null;
+        const currentElapsed =
+          elapsedBase.current +
+          (activeStartedAt.current !== null
+            ? Math.max(0, Math.floor((Date.now() - activeStartedAt.current) / 1000))
+            : 0);
+        const alreadyFinished = limitSec !== null && currentElapsed >= limitSec;
+
         const sessionActive =
-          deepZenLocked && running && !deepZenUnlocked;
+          deepZenLocked && running && !deepZenUnlocked && !alreadyFinished;
 
         const leftApp =
           previousState === 'active' &&
@@ -1763,7 +1801,7 @@ function MainApp() {
           nextState === 'active' &&
           previousState !== 'active'
         ) {
-          Alert.alert(
+          appAlert(
             'Stay focused',
             'You left Abhyas during Deep Zen. Return to your study session and continue focusing.'
           );
@@ -1772,7 +1810,7 @@ function MainApp() {
     );
 
     return () => subscription.remove();
-  }, [deepZenLocked, running, deepZenUnlocked]);
+  }, [deepZenLocked, running, deepZenUnlocked, mode, customMinutes]);
 
   // Update timer using timestamps and automatically save completed countdowns.
   useEffect(() => {
@@ -1780,16 +1818,18 @@ function MainApp() {
       return;
     }
 
+    const effectiveCustom = Math.min(720, Math.max(1, Number(customMinutes) || 30));
     const countdownSeconds =
       mode === 'Pomodoro'
         ? 25 * 60
         : mode === 'Custom'
-          ? customMinutes * 60
+          ? effectiveCustom * 60
           : null;
 
     interval.current = setInterval(() => {
-      const activeSeconds = Math.floor(
-        (Date.now() - activeStartedAt.current) / 1000
+      const activeSeconds = Math.max(
+        0,
+        Math.floor((Date.now() - activeStartedAt.current) / 1000)
       );
 
       const nextElapsed = elapsedBase.current + activeSeconds;
@@ -1950,18 +1990,25 @@ function MainApp() {
     autoSaveTriggered.current = false;
     if (elapsed === 0) {
       setDeepZenUnlocked(false);
+      setDeepZenInterruptions(0);
+      sessionClientIdRef.current = `ses_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       pinningPromptAttempted.current = false;
+    }
+
+    const effectiveCustom = Math.min(720, Math.max(1, Number(customMinutes) || 30));
+    if (mode === 'Custom' && Number(customMinutes) !== effectiveCustom) {
+      setCustomMinutes(effectiveCustom);
     }
 
     const limitSeconds =
       mode === 'Pomodoro'
         ? 25 * 60
         : mode === 'Custom'
-          ? customMinutes * 60
+          ? effectiveCustom * 60
           : null;
 
     if (limitSeconds !== null && elapsed >= limitSeconds) {
-      Alert.alert(
+      appAlert(
         'Timer complete',
         'Your countdown has finished. Save the session or reset the timer before starting again.'
       );
@@ -1978,7 +2025,7 @@ function MainApp() {
     if (savingSession.current) return;
 
     if (deepZenLocked && (running || elapsed > 0)) {
-      Alert.alert(
+      appAlert(
         'Deep Zen Active',
         'You cannot pause this session. Wait until the countdown reaches 00:00.'
       );
@@ -1986,7 +2033,7 @@ function MainApp() {
     }
 
     const activeSeconds = activeStartedAt.current !== null
-      ? Math.floor((Date.now() - activeStartedAt.current) / 1000)
+      ? Math.max(0, Math.floor((Date.now() - activeStartedAt.current) / 1000))
       : 0;
 
     elapsedBase.current += activeSeconds;
@@ -2019,9 +2066,11 @@ function MainApp() {
 
     activeStartedAt.current = null;
     elapsedBase.current = 0;
+    sessionClientIdRef.current = null;
     autoSaveTriggered.current = false;
     pinningPromptAttempted.current = false;
     setDeepZenUnlocked(false);
+    setDeepZenInterruptions(0);
 
     if (Platform.OS === 'android' && NativeModules.FocusLock) {
       NativeModules.FocusLock.stopPinning().catch(() => {});
@@ -2045,15 +2094,16 @@ function MainApp() {
     const finalElapsed =
       elapsedBase.current +
       (activeStartedAt.current !== null
-        ? Math.floor((Date.now() - activeStartedAt.current) / 1000)
+        ? Math.max(0, Math.floor((Date.now() - activeStartedAt.current) / 1000))
         : 0);
 
     if (finalElapsed <= 0) {
-      Alert.alert('No study time', 'Start a session before saving.');
+      appAlert('No study time', 'Start a session before saving.');
       return;
     }
 
     savingSession.current = true;
+    setIsSavingSession(true);
     playTimerTone('save');
 
     // Freeze the timer at its final duration.
@@ -2063,22 +2113,28 @@ function MainApp() {
     setRunning(false);
     setElapsed(finalElapsed);
 
-    const minutes = Math.max(1, Math.round(finalElapsed / 60));
+    const minutes = Math.min(1440, Math.max(1, Math.round(finalElapsed / 60)));
+    const focusScore = Math.max(50, Math.min(100, 94 - (Number(deepZenInterruptions) || 0) * 4));
+    const clientSessionId = sessionClientIdRef.current || `ses_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    sessionClientIdRef.current = clientSessionId;
 
     try {
       await req('/sessions', 'POST', {
         subjectId: selected,
         minutes,
         durationSeconds: finalElapsed,
-        focusScore: 94,
-        mode
+        focusScore,
+        mode,
+        clientSessionId
       });
 
       // Clear timer state only after the POST succeeds.
       elapsedBase.current = 0;
       activeStartedAt.current = null;
+      sessionClientIdRef.current = null;
       setElapsed(0);
       setDeepZenUnlocked(false);
+      setDeepZenInterruptions(0);
       pinningPromptAttempted.current = false;
       if (Platform.OS === 'android' && NativeModules.FocusLock) {
         NativeModules.FocusLock.stopPinning().catch(() => {});
@@ -2088,9 +2144,9 @@ function MainApp() {
       const refreshed = await refresh();
 
       if (refreshed) {
-        Alert.alert('Session saved', `${minutes} minute(s) logged for ${subjects.find(x => x.id === selected)?.name || selected}!`);
+        appAlert('Session saved', `${minutes} minute(s) logged for ${subjects.find(x => x.id === selected)?.name || selected}!`);
       } else {
-        Alert.alert(
+        appAlert(
           'Session submitted',
           'The server accepted your session, but history could not be refreshed. Reopen Analytics to verify it.'
         );
@@ -2103,12 +2159,13 @@ function MainApp() {
       setElapsed(finalElapsed);
       setRunning(false);
 
-      Alert.alert(
+      appAlert(
         'Save failed',
         `Your timer value has been kept. Check your connection before retrying.\n\n${error.message}`
       );
     } finally {
       savingSession.current = false;
+      setIsSavingSession(false);
     }
   }
 
@@ -2523,15 +2580,15 @@ function MainApp() {
     const now = new Date();
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(now.getDate() - 7);
-    const cutoffStr = sevenDaysAgo.toISOString().slice(0, 10);
+    const cutoffStr = getLocalDateString(sevenDaysAgo);
 
     const recentTimeBySub = {};
     const lastSessionDateBySub = {};
 
     sessions.forEach(s => {
-      const sDate = (s.startedAt || '').slice(0, 10);
+      const sDate = getLocalDateString(s.startedAt || '');
       const subId = s.subjectId;
-      if (!subId) return;
+      if (!subId || !sDate) return;
 
       if (sDate >= cutoffStr) {
         recentTimeBySub[subId] = (recentTimeBySub[subId] || 0) + Number(s.minutes || 0);
@@ -2655,12 +2712,12 @@ function MainApp() {
     const remainingMinutes = Math.floor(todayStudyStats.remainingSeconds / 60);
     const progressPercent = todayStudyStats.progressPercent;
     const dailyGoalMinutes = DAILY_GOAL_MINUTES; // 480 minutes (8h)
-    const forestStats = calculateForestGrowth(sessions);
 
-    // Dynamic streak calculation based on days with study sessions
+    // Dynamic streak calculation based on local days with study sessions
     const sessionDays = new Set(
       sessions
-        .map(s => (s.startedAt ? s.startedAt.slice(0, 10) : null))
+        .filter(s => s && s.startedAt)
+        .map(s => getLocalDateString(s.startedAt))
         .filter(Boolean)
     );
     let streakCount = 0;
@@ -2669,7 +2726,7 @@ function MainApp() {
       streakCheckDate.setDate(streakCheckDate.getDate() - 1);
     }
     while (true) {
-      const dStr = streakCheckDate.toISOString().slice(0, 10);
+      const dStr = getLocalDateString(streakCheckDate);
       if (sessionDays.has(dStr)) {
         streakCount++;
         streakCheckDate.setDate(streakCheckDate.getDate() - 1);
@@ -2677,7 +2734,7 @@ function MainApp() {
         break;
       }
     }
-    const currentStreak = Math.max(streakCount, Number(analytics?.currentStreak) || 0, globalStreak || 0);
+    const currentStreak = Math.max(streakCount, globalStreak || 0);
     const currentYear = new Date().getFullYear();
     const dailyQuote = getDailyQuote(lang);
 
@@ -2819,7 +2876,7 @@ function MainApp() {
           </View>
           <View style={{ paddingHorizontal: 9, paddingVertical: 3, borderRadius: 12, backgroundColor: C.soft }}>
             <Text style={txt(11, true, C.blue)}>
-              {todayReminderPlans.length} {todayReminderPlans.length === 1 ? t('task') : t('tasks')} ({todayReminderMins}${t('minsShort', 'm')})
+              {todayReminderPlans.length} {todayReminderPlans.length === 1 ? t('task') : t('tasks')} ({todayReminderMins}{t('minsShort', 'm')})
             </Text>
           </View>
         </View>
@@ -3193,8 +3250,7 @@ function MainApp() {
           label={running ? t('pauseTimer') : t('startTimer')}
           onPress={() => {
             if (running) {
-              setRunning(false);
-              playTimerTone('pause');
+              pauseSession();
             } else {
               handleStartFocus();
             }
@@ -3221,7 +3277,7 @@ function MainApp() {
             <View style={{ backgroundColor: C.blue, width: `${Math.min(100, Math.max(0, Number(syllabusStats?.upsc?.pct) || 0))}%`, height: 6, borderRadius: 6 }} />
           </View>
           <Text style={[txt(10, false, C.muted), { marginTop: 3 }]}>
-            {syllabusStats.upsc.completed} {t('remainingOf', 'of')} {syllabusStats.upsc.total} {t('topicsMastered')}
+            {syllabusStats.upsc.completed} {t('ofCount', 'of')} {syllabusStats.upsc.total} {t('topicsMastered')}
           </Text>
         </View>
 
@@ -3234,7 +3290,7 @@ function MainApp() {
             <View style={{ backgroundColor: '#b45309', width: `${Math.min(100, Math.max(0, Number(syllabusStats.mpsc.pct) || 0))}%`, height: 6, borderRadius: 6 }} />
           </View>
           <Text style={[txt(10, false, C.muted), { marginTop: 3 }]}>
-            {syllabusStats.mpsc.completed} {t('remainingOf', 'of')} {syllabusStats.mpsc.total} {t('topicsMastered')}
+            {syllabusStats.mpsc.completed} {t('ofCount', 'of')} {syllabusStats.mpsc.total} {t('topicsMastered')}
           </Text>
         </View>
 
@@ -3425,7 +3481,7 @@ function MainApp() {
               </Text>
               <Text style={[txt(26, true), { marginVertical: 6 }]}>{currentScope.pct}%</Text>
               <Text style={txt(11, false, C.muted)}>
-                {currentScope.completed} {t('remainingOf', 'of')} {currentScope.total} {t('topicsMastered')}
+                {currentScope.completed} {t('ofCount', 'of')} {currentScope.total} {t('topicsMastered')}
               </Text>
             </View>
             <Ring value={currentScope.pct} size={110} label={t('completed', 'Completed')} />
@@ -4249,7 +4305,7 @@ function MainApp() {
                 />
               </View>
               <Text style={txt(12, false, C.muted)}>
-                {Math.floor(weeklyPlannedMinutes / 60)}h {weeklyPlannedMinutes % 60}m {t('minPlanned')} • {weeklyPlans.filter(p => p.done).length}/{weeklyPlans.length} {t('tasks')} {t('completed')}
+                {Math.floor(weeklyPlannedMinutes / 60)}{t('hoursShort', 'h')} {weeklyPlannedMinutes % 60}{t('minsShort', 'm')} {t('plannedWord', 'planned')} • {weeklyPlans.filter(p => p.done).length}/{weeklyPlans.length} {t('tasks')} {t('completed')}
               </Text>
             </Card>
 
@@ -4494,7 +4550,7 @@ function MainApp() {
                   <View style={{ backgroundColor: C.blue, height: 8, borderRadius: 6, width: `${todayCapacityPct}%` }} />
                 </View>
                 <Text style={[txt(11, false, C.muted), { marginTop: 4 }]}>
-                  {todayPlannedMinutes} {t('minPlanned')} ({Math.floor(todayPlannedMinutes / 60)}${t('hoursShort', 'h')} ${todayPlannedMinutes % 60}${t('minsShort', 'm')})
+                  {todayPlannedMinutes} {t('minPlanned')} ({Math.floor(todayPlannedMinutes / 60)}{t('hoursShort', 'h')} {todayPlannedMinutes % 60}{t('minsShort', 'm')})
                 </Text>
               </View>
 
@@ -4508,7 +4564,7 @@ function MainApp() {
                   <View style={{ backgroundColor: C.green, height: 8, borderRadius: 6, width: `${weeklyCapacityPct}%` }} />
                 </View>
                 <Text style={[txt(11, false, C.muted), { marginTop: 4 }]}>
-                  {Math.floor(weeklyPlannedMinutes / 60)}${t('hoursShort', 'h')} ${weeklyPlannedMinutes % 60}${t('minsShort', 'm')} {t('plannedAcross7Days', 'planned across 7 days')}
+                  {Math.floor(weeklyPlannedMinutes / 60)}{t('hoursShort', 'h')} {weeklyPlannedMinutes % 60}{t('minsShort', 'm')} {t('plannedAcross7Days', 'planned across 7 days')}
                 </Text>
               </View>
             </Card>
@@ -4848,629 +4904,6 @@ function MainApp() {
         setAnalyticsRange={setAnalyticsRange}
       />
     );
-
-    const SettingsModal = () => {
-    if (!settingsOpen) return null;
-
-    return (
-      <Modal
-        visible={settingsOpen}
-        animationType="fade"
-        transparent={true}
-        onRequestClose={() => setSettingsOpen(false)}
-      >
-        <View
-          style={{
-            flex: 1,
-            backgroundColor: 'rgba(0, 0, 0, 0.55)',
-            justifyContent: 'center',
-            alignItems: 'center',
-            paddingHorizontal: 12,
-            paddingVertical: 16,
-            width: '100%'
-          }}
-        >
-          <View
-            style={{
-              backgroundColor: C.cardBg,
-              width: '100%',
-              maxWidth: 460,
-              height: Platform.OS === 'web' ? '84vh' : '82%',
-              maxHeight: 660,
-              borderRadius: 16,
-              borderWidth: 1,
-              borderColor: C.line,
-              overflow: 'hidden',
-              display: 'flex',
-              flexDirection: 'column'
-            }}
-          >
-            {/* Modal Header */}
-            <View
-              style={{
-                flexDirection: 'row',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                paddingHorizontal: 14,
-                paddingVertical: 12,
-                borderBottomWidth: 1,
-                borderColor: C.line,
-                backgroundColor: isDark ? '#1e293b' : '#f8fafc'
-              }}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
-                <View
-                  style={{
-                    width: 32,
-                    height: 32,
-                    borderRadius: 10,
-                    backgroundColor: C.soft,
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}
-                >
-                  <Ionicons name="settings" size={18} color={C.blue} />
-                </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text numberOfLines={1} style={txt(14, true)}>{t('settingsTitle')}</Text>
-                  <Text numberOfLines={1} style={txt(10, false, C.muted)}>
-                    {user?.name || 'Aspirant'} • {user?.email || 'student@abhyas.local'}
-                  </Text>
-                </View>
-              </View>
-              <TouchableOpacity
-                onPress={() => setSettingsOpen(false)}
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 14,
-                  backgroundColor: C.soft,
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                <Ionicons name="close" size={18} color={C.muted} />
-              </TouchableOpacity>
-            </View>
-
-            {/* Scrollable Settings Content */}
-            <ScrollView
-              style={{ flex: 1, minHeight: 0, width: '100%' }}
-              contentContainerStyle={{ paddingHorizontal: 14, paddingVertical: 14, paddingBottom: 32 }}
-              showsVerticalScrollIndicator={true}
-              keyboardShouldPersistTaps="handled"
-            >
-              {/* 1. Language Selector (Compact Size) */}
-              <View style={{ marginBottom: 16 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3 }}>
-                  <Ionicons name="globe-outline" size={16} color={C.blue} />
-                  <Text style={txt(12, true)}>{t('appLanguage')}</Text>
-                </View>
-                <Text style={[txt(10, false, C.muted), { marginBottom: 8 }]}>
-                  {t('chooseLanguage')}
-                </Text>
-                <View style={{ flexDirection: 'row', gap: 6, width: '100%' }}>
-                  {AVAILABLE_LANGUAGES.map(l => {
-                    const isSelected = lang === l.code;
-                    return (
-                      <TouchableOpacity
-                        key={l.code}
-                        onPress={() => changeLanguage(l.code)}
-                        activeOpacity={0.7}
-                        style={{
-                          flex: 1,
-                          minWidth: 0,
-                          backgroundColor: isSelected ? (isDark ? '#1e3a5f' : '#eff6ff') : (isDark ? '#1e293b' : '#ffffff'),
-                          borderColor: isSelected ? C.blue : C.line,
-                          borderWidth: 1.5,
-                          borderRadius: 10,
-                          paddingVertical: 7,
-                          paddingHorizontal: 4,
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                      >
-                        <Text style={{ fontSize: 10, fontWeight: '700', color: isSelected ? C.blue : C.muted, textTransform: 'uppercase', marginBottom: 1 }}>
-                          {l.code}
-                        </Text>
-                        <Text numberOfLines={1} style={txt(11, true, isSelected ? C.blue : C.ink)}>{l.nativeName}</Text>
-                        <Text numberOfLines={1} style={txt(9, false, C.muted)}>{l.name}</Text>
-                        {isSelected && (
-                          <View
-                            style={{
-                              marginTop: 2,
-                              backgroundColor: C.blue,
-                              borderRadius: 6,
-                              paddingHorizontal: 5,
-                              paddingVertical: 1
-                            }}
-                          >
-                            <Text style={{ fontSize: 8, fontWeight: '700', color: '#ffffff' }}>{t('active', 'Active')}</Text>
-                          </View>
-                        )}
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
-              </View>
-
-              {/* 2. Appearance: Light & Dark Mode */}
-              <View style={{ marginBottom: 16, paddingTop: 14, borderTopWidth: 1, borderColor: C.line }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3 }}>
-                  <Ionicons name="contrast-outline" size={16} color={C.blue} />
-                  <Text style={txt(12, true)}>{t('appearance')}</Text>
-                </View>
-                <Text style={[txt(10, false, C.muted), { marginBottom: 8 }]}>
-                  {t('themeDescription')}
-                </Text>
-                <View style={{ flexDirection: 'row', gap: 8, width: '100%' }}>
-                  <TouchableOpacity
-                    onPress={() => { if (isDark) toggleTheme(); }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 6,
-                      paddingVertical: 9,
-                      paddingHorizontal: 8,
-                      borderRadius: 10,
-                      borderWidth: 1.5,
-                      borderColor: !isDark ? C.blue : C.line,
-                      backgroundColor: !isDark ? (isDark ? '#1e3a5f' : '#eff6ff') : C.cardBg
-                    }}
-                  >
-                    <Ionicons name="sunny" size={16} color={!isDark ? C.blue : C.muted} />
-                    <Text style={txt(11, true, !isDark ? C.blue : C.ink)}>{t('lightMode')}</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => { if (!isDark) toggleTheme(); }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 6,
-                      paddingVertical: 9,
-                      paddingHorizontal: 8,
-                      borderRadius: 10,
-                      borderWidth: 1.5,
-                      borderColor: isDark ? '#fbbf24' : C.line,
-                      backgroundColor: isDark ? '#1e2942' : C.cardBg
-                    }}
-                  >
-                    <Ionicons name="moon" size={16} color={isDark ? '#fbbf24' : C.muted} />
-                    <Text style={txt(11, true, isDark ? '#fbbf24' : C.ink)}>{t('darkMode')}</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-              {/* 3. Notifications & Routines */}
-              <View style={{ marginBottom: 16, paddingTop: 14, borderTopWidth: 1, borderColor: C.line }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3 }}>
-                  <Ionicons name="notifications-outline" size={16} color={C.blue} />
-                  <Text style={txt(12, true)}>{t('notificationsTitle')}</Text>
-                  {unread.length > 0 && (
-                    <View style={{ backgroundColor: '#ef4444', borderRadius: 8, paddingHorizontal: 5, paddingVertical: 1 }}>
-                      <Text style={{ fontSize: 9, fontWeight: '700', color: '#ffffff' }}>{unread.length} {t('new', 'new')}</Text>
-                    </View>
-                  )}
-                </View>
-                <Text style={[txt(10, false, C.muted), { marginBottom: 8 }]}>
-                  {t('notificationDesc')}
-                </Text>
-                <View style={{ gap: 6, width: '100%' }}>
-                  <TouchableOpacity
-                    onPress={() => {
-                      setSettingsOpen(false);
-                      setNotifOpen(true);
-                    }}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      backgroundColor: isDark ? '#1e293b' : '#f8fafc',
-                      padding: 10,
-                      borderRadius: 10,
-                      borderWidth: 1,
-                      borderColor: C.line
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
-                      <Ionicons name="list-outline" size={16} color={C.blue} />
-                      <Text style={txt(12, true)}>{t('openNotificationsView')}</Text>
-                    </View>
-                    <Ionicons name="chevron-forward" size={14} color={C.muted} />
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={requestBrowserReminder}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      backgroundColor: isDark ? '#1e293b' : '#f8fafc',
-                      padding: 10,
-                      borderRadius: 10,
-                      borderWidth: 1,
-                      borderColor: C.line
-                    }}
-                  >
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
-                      <Ionicons name="desktop-outline" size={16} color={C.blue} />
-                      <Text style={txt(12, true)}>{t('enableBrowserAlerts')}</Text>
-                    </View>
-                    <Ionicons name="shield-checkmark-outline" size={14} color={C.green} />
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-              {/* 4. Manual & Offline Study Logging */}
-              <View style={{ marginBottom: 16, paddingTop: 14, borderTopWidth: 1, borderColor: C.line }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 3 }}>
-                  <Ionicons name="book-outline" size={16} color={C.blue} />
-                  <Text style={txt(12, true)}>{t('manualOfflineLogging', 'Manual & Offline Study Logging')}</Text>
-                </View>
-                <Text style={[txt(10, false, C.muted), { marginBottom: 8 }]}>
-                  {t('manualOfflineDesc', 'Log textbook readings, library sessions, and past study hours.')}
-                </Text>
-
-                <TouchableOpacity
-                  onPress={() => {
-                    setSettingsOpen(false);
-                    setManualLogMode('offline');
-                    setManualLogOpen(true);
-                  }}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    backgroundColor: isDark ? '#142a1e' : '#f0fdf4',
-                    padding: 11,
-                    borderRadius: 10,
-                    borderWidth: 1.5,
-                    borderColor: isDark ? '#059669' : '#86efac'
-                  }}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
-                    <Ionicons name="book-outline" size={18} color="#059669" />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text style={txt(12, true, isDark ? '#34d399' : '#15803d')}>{t('logOfflineBookStudy', 'Log Offline Book Study')}</Text>
-                      <Text style={[txt(10, false, C.muted), { marginTop: 1 }]} numberOfLines={1}>
-                        {t('logOfflineBookDesc', 'Includes past hours entry, textbooks, and library study')}
-                      </Text>
-                    </View>
-                  </View>
-                  <Ionicons name="chevron-forward" size={16} color="#059669" />
-                </TouchableOpacity>
-              </View>
-
-              {/* 5. Sound Alerts */}
-              <View style={{ marginBottom: 16, paddingTop: 14, borderTopWidth: 1, borderColor: C.line }}>
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <View style={{ flex: 1, marginRight: 8, minWidth: 0 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                      <Ionicons name="volume-high-outline" size={16} color={C.blue} />
-                      <Text style={txt(12, true)}>{t('soundAlerts')}</Text>
-                    </View>
-                    <Text style={[txt(10, false, C.muted), { marginTop: 2 }]}>
-                      {t('soundAlertsDesc')}
-                    </Text>
-                  </View>
-                  <TouchableOpacity
-                    onPress={async () => {
-                      const next = !timerSoundEnabled;
-                      setTimerSoundEnabled(next);
-                      await AsyncStorage.setItem('abhyas_timer_sound', String(next));
-                      if (next) playTimerTone('start');
-                    }}
-                    style={{
-                      backgroundColor: timerSoundEnabled ? C.blue : (isDark ? '#334155' : '#e2e8f0'),
-                      paddingHorizontal: 10,
-                      paddingVertical: 5,
-                      borderRadius: 12
-                    }}
-                  >
-                    <Text style={txt(10, true, timerSoundEnabled ? '#ffffff' : C.muted)}>
-                      {timerSoundEnabled ? t('on') : t('off')}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-              {/* 5b. Server & Network Connection (Wi-Fi & Hotspot) */}
-              <View style={{ marginBottom: 16, paddingTop: 14, borderTopWidth: 1, borderColor: C.line }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Ionicons name="wifi-outline" size={16} color={C.blue} />
-                    <Text style={txt(12, true)}>{lang === 'mr' ? 'सर्व्हर व नेटवर्क कनेक्टिव्हिटी' : 'Server & Network Connectivity'}</Text>
-                  </View>
-                  <View style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    backgroundColor: serverStatus === 'online' ? (isDark ? '#064e3b' : '#ecfdf5') : (isDark ? '#451a03' : '#fef3c7'),
-                    paddingHorizontal: 8,
-                    paddingVertical: 2,
-                    borderRadius: 10
-                  }}>
-                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: serverStatus === 'online' ? '#10b981' : '#f59e0b', marginRight: 4 }} />
-                    <Text style={{ fontSize: 9.5, fontWeight: '700', color: serverStatus === 'online' ? '#059669' : '#d97706' }}>
-                      {serverStatus === 'online' ? (lang === 'mr' ? 'सक्रिय' : 'Online') : (lang === 'mr' ? 'तपासा' : 'Check')}
-                    </Text>
-                  </View>
-                </View>
-                <Text style={[txt(10, false, C.muted), { marginBottom: 8 }]}>
-                  {lang === 'mr'
-                    ? 'वाय-फाय, हॉटस्पॉट किंवा क्लाउड सर्व्हर पत्ता कॉन्फिगर करा'
-                    : 'Works across all Wi-Fi networks & mobile hotspots. Set or test server IP.'}
-                </Text>
-
-                {/* Server Input */}
-                <View style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  backgroundColor: isDark ? '#1e293b' : '#f8fafc',
-                  borderWidth: 1,
-                  borderColor: C.line,
-                  borderRadius: 10,
-                  paddingHorizontal: 10,
-                  marginBottom: 8
-                }}>
-                  <Ionicons name="link-outline" size={15} color={C.muted} style={{ marginRight: 6 }} />
-                  <TextInput
-                    value={serverUrlInput}
-                    onChangeText={(val) => {
-                      setServerUrlInput(val);
-                      setServerTestMsg('');
-                    }}
-                    placeholder="http://10.116.34.214:4000/api"
-                    placeholderTextColor={C.muted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    style={{
-                      flex: 1,
-                      fontSize: 11.5,
-                      color: C.ink,
-                      paddingVertical: 8
-                    }}
-                  />
-                  {Boolean(serverUrlInput) && (
-                    <TouchableOpacity onPress={() => setServerUrlInput('')} style={{ padding: 4 }}>
-                      <Ionicons name="close-circle" size={15} color={C.muted} />
-                    </TouchableOpacity>
-                  )}
-                </View>
-
-                {/* Quick Presets */}
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-                  <TouchableOpacity
-                    onPress={() => {
-                      setServerUrlInput('https://mpsc-upsc-study-hours.onrender.com/api');
-                      handleSaveServerUrl('https://mpsc-upsc-study-hours.onrender.com/api');
-                    }}
-                    style={{
-                      backgroundColor: isDark ? '#1e3850' : '#f0fdf4',
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: '#86efac'
-                    }}
-                  >
-                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#15803d' }}>
-                      ☁️ Cloud (Render)
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => {
-                      setServerUrlInput('');
-                      handleSaveServerUrl('');
-                    }}
-                    style={{
-                      backgroundColor: isDark ? '#1e3850' : '#eff6ff',
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: '#93c5fd'
-                    }}
-                  >
-                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#1d4ed8' }}>
-                      ⚡ Auto Detect (Any Wi-Fi)
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => {
-                      setServerUrlInput('http://localhost:4000/api');
-                      setServerTestMsg('');
-                    }}
-                    style={{
-                      backgroundColor: isDark ? '#1e3850' : '#f0f9ff',
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: '#93c5fd'
-                    }}
-                  >
-                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#1d4ed8' }}>
-                      Localhost (4000)
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => {
-                      setServerUrlInput('http://192.168.137.1:4000/api');
-                      setServerTestMsg('');
-                    }}
-                    style={{
-                      backgroundColor: isDark ? '#1e3850' : '#f0fdf4',
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: '#86efac'
-                    }}
-                  >
-                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#15803d' }}>
-                      Win Hotspot (192.168.137.1)
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => {
-                      setServerUrlInput('http://192.168.43.1:4000/api');
-                      setServerTestMsg('');
-                    }}
-                    style={{
-                      backgroundColor: isDark ? '#3b2f15' : '#fffbeb',
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: '#fde68a'
-                    }}
-                  >
-                    <Text style={{ fontSize: 10, fontWeight: '700', color: '#b45309' }}>
-                      Phone Hotspot (192.168.43.1)
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                {/* Test & Save buttons */}
-                <View style={{ flexDirection: 'row', gap: 8 }}>
-                  <TouchableOpacity
-                    onPress={() => handleTestServerConnection(serverUrlInput)}
-                    disabled={serverTesting}
-                    style={{
-                      flex: 1,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      backgroundColor: isDark ? '#1e293b' : '#f1f5f9',
-                      paddingVertical: 8,
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: C.line
-                    }}
-                  >
-                    {serverTesting ? (
-                      <ActivityIndicator size="small" color={C.blue} />
-                    ) : (
-                      <>
-                        <Ionicons name="pulse-outline" size={14} color={C.blue} style={{ marginRight: 4 }} />
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: C.blue }}>
-                          {lang === 'mr' ? 'कनेक्शन तपासा' : 'Test Connection'}
-                        </Text>
-                      </>
-                    )}
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => handleSaveServerUrl(serverUrlInput)}
-                    style={{
-                      flex: 1,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      backgroundColor: C.blue,
-                      paddingVertical: 8,
-                      borderRadius: 8
-                    }}
-                  >
-                    <Ionicons name="checkmark-sharp" size={14} color="#ffffff" style={{ marginRight: 4 }} />
-                    <Text style={{ fontSize: 11, fontWeight: '800', color: '#ffffff' }}>
-                      {lang === 'mr' ? 'लागू करा' : 'Save & Connect'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                {Boolean(serverTestMsg) && (
-                  <Text style={{
-                    fontSize: 10.5,
-                    fontWeight: '600',
-                    marginTop: 6,
-                    color: serverTestMsg.includes('✅') ? '#059669' : '#dc2626'
-                  }}>
-                    {serverTestMsg}
-                  </Text>
-                )}
-              </View>
-
-              {/* 6. Sign Out Button */}
-              <View style={{ marginBottom: 12, paddingTop: 14, borderTopWidth: 1, borderColor: C.line }}>
-                <TouchableOpacity
-                  onPress={async () => {
-                    showAppDialog({
-                      title: t('signOut') || 'Sign Out',
-                      message: `${t('confirmSignOut') || 'Are you sure you want to sign out?'}\n\n${user?.name || ''} (${user?.email || ''})`,
-                      icon: 'log-out-outline',
-                      type: 'confirm',
-                      danger: true,
-                      confirmText: t('signOut') || 'Sign Out',
-                      cancelText: t('cancel') || 'Cancel',
-                      onConfirm: () => {
-                        closeAppDialog();
-                        setSettingsOpen(false);
-                        handleSignOut();
-                      }
-                    });
-                  }}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    backgroundColor: isDark ? '#3b181e' : '#fef2f2',
-                    borderColor: isDark ? '#7f1d1d' : '#fecaca',
-                    borderWidth: 1,
-                    paddingVertical: 10,
-                    borderRadius: 10,
-                    gap: 6
-                  }}
-                >
-                  <Ionicons name="log-out-outline" size={16} color="#ef4444" />
-                  <Text style={txt(12, true, '#ef4444')}>{t('signOut')}</Text>
-                </TouchableOpacity>
-              </View>
-
-              {/* App Info Footer */}
-              <View style={{ alignItems: 'center', paddingVertical: 6 }}>
-                <Text style={txt(10, false, C.muted)}>{t('appVersion')}</Text>
-              </View>
-            </ScrollView>
-
-            {/* Modal Bottom Action */}
-            <View
-              style={{
-                padding: 12,
-                borderTopWidth: 1,
-                borderColor: C.line,
-                backgroundColor: isDark ? '#1e293b' : '#f8fafc',
-                alignItems: 'center'
-              }}
-            >
-              <TouchableOpacity
-                onPress={() => setSettingsOpen(false)}
-                style={{
-                  backgroundColor: C.blue,
-                  width: '100%',
-                  paddingVertical: 10,
-                  borderRadius: 10,
-                  alignItems: 'center'
-                }}
-              >
-                <Text style={txt(12, true, '#ffffff')}>{t('done')}</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
-    );
-  };
 
   const ManualLogModal = () => {
     if (!manualLogOpen) return null;
@@ -5964,7 +5397,7 @@ function MainApp() {
           </View>
         ) : remindersOpen ? (
           <View style={{ flex: 1, width: '100%' }}>
-            <ReminderSettingsScreen onBack={() => setRemindersOpen(false)} lang={lang} theme={C} isDarkMode={isDark} />
+            <ReminderSettingsScreen onBack={() => setRemindersOpen(false)} user={user} lang={lang} theme={C} isDarkMode={isDark} />
           </View>
         ) : profileOpen ? (
           <View style={{ flex: 1, width: '100%' }}>
@@ -6001,8 +5434,6 @@ function MainApp() {
                 refresh();
               }}
               unreadCount={unread.length}
-              theme={C}
-              isDarkMode={isDark}
               onProfileUpdated={async (updatedUser) => {
                 const data = await req('/me', 'PATCH', {
                   name: updatedUser.name,
@@ -6017,13 +5448,24 @@ function MainApp() {
                 } catch {}
                 return data.user;
               }}
-              studyGoal={dailyGoalHours || 6}
+              studyGoal={dailyGoalHours || 8}
               studyStreak={globalStreak}
               totalMinutes={total}
               lang={lang}
               theme={C}
               isDarkMode={isDark}
               onToggleTheme={toggleTheme}
+            />
+          </View>
+        ) : (tab === 'Ticket Support' || tab === 'Support') ? (
+          <View style={{ flex: 1, width: '100%' }}>
+            <TicketSupportScreen
+              user={user}
+              theme={C}
+              isDarkMode={isDark}
+              onBack={() => setTab('Dashboard')}
+              req={req}
+              lang={lang}
             />
           </View>
         ) : (
@@ -6055,7 +5497,7 @@ function MainApp() {
                 pauseSession={pauseSession}
                 finish={finish}
                 resetSession={resetSession}
-                saving={savingSession.current}
+                saving={isSavingSession}
                 selected={selected}
                 subjects={subjects && subjects.length > 0 ? subjects : DEFAULT_SYLLABUS_SUBJECTS}
                 setSelected={setSelected}
@@ -6092,23 +5534,11 @@ function MainApp() {
                 />
             ) : tab === 'Planner' ? (
               <Planner />
-            ) : tab === 'Ticket Support' || tab === 'Support' ? (
-              <TicketSupportScreen
-                user={user}
-                theme={C}
-                isDarkMode={isDark}
-                onBack={() => setTab('Dashboard')}
-                req={req}
-                lang={lang}
-              />
             ) : (
               <Analytics />
             )}
           </ScrollView>
         )}
-
-        {/* Settings Modal Sheet */}
-        <SettingsModal />
 
         {/* Dedicated Manual & Offline Study Logger Modal */}
         <ManualLogModal />

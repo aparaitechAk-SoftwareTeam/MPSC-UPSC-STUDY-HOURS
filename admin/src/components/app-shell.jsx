@@ -120,7 +120,7 @@ export function NotificationBell() {
   const [loading, setLoading] = useState(false);
   const containerRef = useRef(null);
   const buttonRef = useRef(null);
-  const API = import.meta.env.VITE_API_URL || "http://localhost:4000/api";
+  const API = import.meta.env.VITE_API_URL || (typeof window !== 'undefined' && window.location?.hostname ? `http://${window.location.hostname}:4000/api` : "http://localhost:4000/api");
 
   const fetchNotifications = useCallback(async () => {
     const token = localStorage.getItem("abhyas_admin_token");
@@ -202,7 +202,7 @@ export function NotificationBell() {
         <div
           role="dialog"
           aria-label="Notifications popup"
-          className="absolute right-0 top-full mt-2 w-80 sm:w-96 rounded-2xl border bg-card/95 backdrop-blur-md shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+          className="absolute right-0 top-full mt-2 w-[calc(100vw-2rem)] max-w-80 sm:w-96 sm:max-w-none rounded-2xl border bg-card/95 backdrop-blur-md shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150"
         >
           {/* Header */}
           <div className="flex items-center justify-between border-b px-4 py-3 bg-muted/30">
@@ -301,7 +301,7 @@ export function AppShell({ title, children, onSignOut }) {
         <Sidebar onSignOut={onSignOut} />
       </aside>
       {mobileOpen && (<div className="fixed inset-0 z-50 lg:hidden">
-          <div className="absolute inset-0 bg-foreground/40" onClick={() => setMobileOpen(false)}/>
+          <div className="absolute inset-0 bg-black/50" onClick={() => setMobileOpen(false)}/>
           <div className="relative h-full w-64">
             <Sidebar onNavigate={() => setMobileOpen(false)} onSignOut={onSignOut}/>
             <button aria-label="Close menu" onClick={() => setMobileOpen(false)} className="absolute right-3 top-6 text-sidebar-foreground">

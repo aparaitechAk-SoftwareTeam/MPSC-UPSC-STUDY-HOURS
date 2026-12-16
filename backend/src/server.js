@@ -7,6 +7,8 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const nodemailer = require('nodemailer');
@@ -14,6 +16,7 @@ const crypto = require('crypto');
 const mongoose = require('mongoose');
 
 const { connectDB } = require('./db');
+const { processMitraMessage } = require('./mitraEngine');
 
 const {
     User,
@@ -34,6 +37,40 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const app = express();
+
+app.use(helmet({
+  contentSecurityPolicy: false,
+  crossOriginEmbedderPolicy: false
+}));
+
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Please try again in a few minutes.' }
+});
+
+const otpRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many verification attempts. Please wait a few minutes and request a new code.' }
+});
+
+function generateId(prefix = '') {
+  const token = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  return prefix ? `${prefix}_${token}` : token;
+}
+
+function getLocalIstDateStr(input = Date.now()) {
+  const d = new Date(input);
+  if (isNaN(d.getTime())) return '';
+  // Default to IST (UTC+05:30) for exam aspirant backend alignment
+  const ist = new Date(d.getTime() + 330 * 60 * 1000);
+  return ist.toISOString().slice(0, 10);
+}
 
 // Support Private Network Access and instant preflights for Chrome/Edge on ANY Wi-Fi
 app.use((req, res, next) => {
@@ -76,19 +113,30 @@ function isDbMongo() {
   return mongoose.connection.readyState === 1;
 }
 
-// Resilient DB executor: attempts MongoDB if ready, automatically falls back to local JSON db on error/network drop
+// Resilient DB executor: falls back to local JSON only on DB connection/network issues in non-production
 async function withDb(mongoFn, jsonFn) {
   if (isDbMongo()) {
     try {
       return await mongoFn();
     } catch (err) {
-      if (process.env.NODE_ENV === 'production') {
+      const msg = String(err?.message || '').toLowerCase();
+      const name = String(err?.name || '');
+      const isConnectionErr =
+        name.includes('Network') ||
+        name.includes('ServerSelection') ||
+        name.includes('NotConnected') ||
+        msg.includes('buffering timed out') ||
+        msg.includes('topology') ||
+        msg.includes('econnrefused') ||
+        msg.includes('etimedout');
+
+      if (!isConnectionErr || process.env.NODE_ENV === 'production') {
         console.error('[DB Error] MongoDB operation failed:', err.message);
         throw err;
       }
 
       console.warn(
-        `[DB Failover] MongoDB query failed (${err.message}). Using local db.json.`
+        `[DB Failover] MongoDB connection failed (${err.message}). Using local db.json.`
       );
       return await jsonFn();
     }
@@ -134,8 +182,49 @@ function writeJsonDb(data) {
   }
 }
 
-// In-memory OTP storage with TTL
+// In-memory OTP storage with TTL cleanup
 const otpStore = new Map();
+const verifiedOtpTargets = new Map();
+
+function canonicalOtpKey(rawTarget) {
+  const clean = String(rawTarget || '').trim().toLowerCase();
+  if (!clean) return '';
+  if (clean.includes('@')) return clean;
+  const digits = clean.replace(/\D/g, '');
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function normalizeOtpType(rawType) {
+  const t = String(rawType || 'reset-password').trim().toLowerCase();
+  if (t === 'forgot' || t === 'reset' || t === 'reset-password') return 'reset-password';
+  if (t === 'signup' || t === 'register') return 'signup';
+  if (t === 'login' || t === 'login-otp') return 'login';
+  return t;
+}
+
+function getOtpRecord(rawTarget) {
+  const key = canonicalOtpKey(rawTarget);
+  return key ? { key, record: otpStore.get(key) } : { key: '', record: null };
+}
+
+function deleteOtpRecord(rawTarget, extraKeys = []) {
+  const key = canonicalOtpKey(rawTarget);
+  if (key) otpStore.delete(key);
+  for (const k of extraKeys) {
+    const ck = canonicalOtpKey(k);
+    if (ck) otpStore.delete(ck);
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of otpStore.entries()) {
+    if (!v || now > v.expiresAt) otpStore.delete(k);
+  }
+  for (const [k, v] of verifiedOtpTargets.entries()) {
+    if (!v || now > v.expiresAt) verifiedOtpTargets.delete(k);
+  }
+}, 5 * 60 * 1000).unref();
 
 // Configure Nodemailer SMTP Transport
 let realTransporter = null;
@@ -173,12 +262,27 @@ async function sendRealEmail(to, subject, html) {
 }
 
 function auth(role) {
-    return (req, res, next) => {
+    return async (req, res, next) => {
         try {
             const t = (req.headers.authorization || '').replace(/^Bearer /, '');
+            if (!t) return res.status(401).json({ error: 'Authentication required' });
             const u = jwt.verify(t, secret);
-            if (role && u.role !== role) return res.status(403).json({ error: 'Forbidden' });
-            req.user = u;
+            const dbUser = await withDb(
+                () => User.findOne({ id: u.id }, 'id role name email').lean(),
+                () => (readJsonDb().users || []).find(x => x.id === u.id)
+            );
+            if (!dbUser) {
+                return res.status(401).json({ error: 'Account session is no longer valid. Please sign in again.' });
+            }
+            if (role && dbUser.role !== role) {
+                return res.status(403).json({ error: 'Forbidden' });
+            }
+            req.user = {
+                id: dbUser.id,
+                role: dbUser.role,
+                name: dbUser.name || u.name || '',
+                email: dbUser.email || u.email || ''
+            };
             next();
         } catch {
             return res.status(401).json({ error: 'Authentication required' });
@@ -212,12 +316,17 @@ app.get('/api/health', (req, res) => {
   const mongoReady = isDbMongo();
   const production = process.env.NODE_ENV === 'production';
   const healthy = mongoReady || !production;
+  const provider = (process.env.PAYMENT_PROVIDER || '').trim().toLowerCase();
+  const paymentConfigured =
+    provider === 'razorpay' &&
+    Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
 
   res.status(healthy ? 200 : 503).json({
     ok: healthy,
     service: 'Abhyas Tracker API',
     storage: mongoReady ? 'mongodb' : 'local-json',
-    databaseConnected: mongoReady
+    databaseConnected: mongoReady,
+    paymentConfigured
   });
 });
 
@@ -259,10 +368,12 @@ function buildUserLookupQueries(rawTarget) {
   // Only query phone/mobile if digits is at least 10 numbers long! Never query empty string!
   if (digits.length >= 10) {
     const last10 = digits.slice(-10);
+    const tailRegex = new RegExp(`${last10.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
     mongoQueries.push({ phone: digits });
     mongoQueries.push({ mobile: digits });
     mongoQueries.push({ phone: last10 });
     mongoQueries.push({ mobile: last10 });
+    mongoQueries.push({ phone: tailRegex });
   }
 
   const jsonMatcher = (u) => {
@@ -271,8 +382,10 @@ function buildUserLookupQueries(rawTarget) {
     if (target && uEmail === target) return true;
     if (digits.length >= 10) {
       const last10 = digits.slice(-10);
-      if (u.mobile && (u.mobile === digits || u.mobile === last10)) return true;
-      if (u.phone && (u.phone === digits || u.phone === last10)) return true;
+      const uMobileDigits = String(u.mobile || '').replace(/\D/g, '');
+      const uPhoneDigits = String(u.phone || '').replace(/\D/g, '');
+      if (uMobileDigits && (uMobileDigits === digits || uMobileDigits.slice(-10) === last10)) return true;
+      if (uPhoneDigits && (uPhoneDigits === digits || uPhoneDigits.slice(-10) === last10)) return true;
     }
     return false;
   };
@@ -283,44 +396,33 @@ function buildUserLookupQueries(rawTarget) {
 // -------------------------------------------------------------
 // OTP Verification & Forgot Password
 // -------------------------------------------------------------
-app.post('/api/auth/send-otp', async (req, res) => {
-  const { target, type = 'forgot', method = 'email' } = req.body || {};
-  const cleanTarget = String(target || '').trim().toLowerCase();
+app.post('/api/auth/send-otp', otpRateLimiter, async (req, res) => {
+  const { target, type: rawType = 'forgot', method = 'email' } = req.body || {};
+  if (typeof target !== 'string') {
+    return res.status(400).json({ error: 'Email address or mobile number is required' });
+  }
+  const cleanTarget = target.trim().toLowerCase();
+  const type = normalizeOtpType(rawType);
 
   if (!cleanTarget) {
     return res.status(400).json({ error: 'Email address or mobile number is required' });
   }
+  if (!['signup', 'login', 'reset-password'].includes(type)) {
+    return res.status(400).json({ error: 'Invalid OTP request type' });
+  }
 
-  // Generate 6-digit cryptographic random OTP
-  const code = String(crypto.randomInt(100000, 999999));
+  // Generate 6-digit cryptographic random OTP (100000 - 999999 inclusive)
+  const code = String(crypto.randomInt(100000, 1000000));
   const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
-
-  otpStore.set(cleanTarget, {
-    code,
-    type,
-    method,
-    expiresAt
-  });
-
-  console.log(`[AUTH OTP DISPATCH] Target: ${cleanTarget} | Code: ${code} | Type: ${type}`);
-
-  const emailHtml = `
-    <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
-      <h2 style="color: #1e3a8a; margin-top: 0; text-align: center;">Abhyas Tracker Security</h2>
-      <p style="color: #475569; font-size: 15px;">Your single-use verification code for <strong>${type === 'login' ? 'Instant Sign In' : (type === 'signup' ? 'Account Registration' : 'Password Reset')}</strong> is:</p>
-      <div style="text-align: center; margin: 28px 0;">
-        <span style="font-size: 34px; font-weight: 800; letter-spacing: 8px; color: #2563eb; background: #eff6ff; padding: 12px 24px; border-radius: 8px; border: 1px dashed #bfdbfe; display: inline-block;">
-          ${code}
-        </span>
-      </div>
-      <p style="color: #64748b; font-size: 13px;">This code expires in 10 minutes. For your security, never share this code with anyone.</p>
-    </div>
-  `;
+  const canonicalKey = canonicalOtpKey(cleanTarget);
 
   let recipientEmail = cleanTarget;
   let user = null;
 
   if (cleanTarget.includes('@')) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanTarget)) {
+      return res.status(400).json({ error: 'Please enter a valid email address' });
+    }
     let existingUser = null;
     try {
       existingUser = await withDb(
@@ -338,79 +440,104 @@ app.post('/api/auth/send-otp', async (req, res) => {
       });
     }
 
-    if ((type === 'login' || type === 'forgot' || type === 'reset-password') && !existingUser) {
+    if ((type === 'login' || type === 'reset-password') && !existingUser) {
       return res.status(404).json({
         error: `No registered student account found for ${cleanTarget}. Please verify your email address or sign up first!`
       });
     }
-  }
-  if (method === 'mobile' || !cleanTarget.includes('@')) {
-    const lookup = buildUserLookupQueries(cleanTarget);
-    const cleanMobile = lookup.digits;
-    if (cleanMobile.length >= 10) {
-      try {
-        user = await withDb(
-          () => User.findOne({ $or: lookup.mongoQueries }),
-          () => (readJsonDb().users || []).find(lookup.jsonMatcher)
-        );
-      } catch (err) {
-        console.warn('[OTP Lookup Warning]', err.message);
-      }
-    }
 
-    if (user && user.email) {
-      recipientEmail = user.email;
-      otpStore.set(user.email.toLowerCase(), {
-        code,
-        type,
-        method,
-        expiresAt
-      });
-      sendRealEmail(user.email, `Your Abhyas Verification Code: ${code}`, emailHtml)
-        .catch(err => console.error('[EMAIL DISPATCH ERROR]', err.message));
-    } else if (type === 'signup') {
-      // Signing up with new mobile number: allow verification to proceed
-      recipientEmail = cleanMobile;
-    } else {
-      return res.status(404).json({
-        error: `No registered student account found for mobile ${cleanMobile}. Please sign up first with your email and mobile number!`
+    if (type === 'reset-password' && existingUser && existingUser.role === 'admin') {
+      return res.status(403).json({
+        error: 'Administrator passwords cannot be reset via self-service OTP.'
       });
     }
   } else {
-    sendRealEmail(cleanTarget, `Your Abhyas Verification Code: ${code}`, emailHtml)
+    const lookup = buildUserLookupQueries(cleanTarget);
+    if (lookup.digits.length < 10) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number or email address.' });
+    }
+    try {
+      user = await withDb(
+        () => User.findOne({ $or: lookup.mongoQueries }),
+        () => (readJsonDb().users || []).find(lookup.jsonMatcher)
+      );
+    } catch (err) {
+      console.warn('[OTP Lookup Warning]', err.message);
+    }
+
+    if (type === 'reset-password' && user && user.role === 'admin') {
+      return res.status(403).json({
+        error: 'Administrator passwords cannot be reset via self-service OTP.'
+      });
+    }
+
+    if (user && user.email) {
+      recipientEmail = user.email.toLowerCase();
+    } else if (type === 'signup') {
+      recipientEmail = lookup.digits.slice(-10);
+    } else {
+      return res.status(404).json({
+        error: `No registered student account found for mobile ${lookup.digits}. Please sign up first with your email and mobile number!`
+      });
+    }
+  }
+
+  otpStore.set(canonicalKey, {
+    code,
+    type,
+    method,
+    expiresAt
+  });
+  verifiedOtpTargets.delete(canonicalKey);
+
+  console.log(`[AUTH OTP DISPATCH] Channel: ${method} | Type: ${type}`);
+
+  const emailHtml = `
+    <div style="font-family: Arial, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+      <h2 style="color: #1e3a8a; margin-top: 0; text-align: center;">Abhyas Tracker Security</h2>
+      <p style="color: #475569; font-size: 15px;">Your single-use verification code for <strong>${type === 'login' ? 'Instant Sign In' : (type === 'signup' ? 'Account Registration' : 'Password Reset')}</strong> is:</p>
+      <div style="text-align: center; margin: 28px 0;">
+        <span style="font-size: 34px; font-weight: 800; letter-spacing: 8px; color: #2563eb; background: #eff6ff; padding: 12px 24px; border-radius: 8px; border: 1px dashed #bfdbfe; display: inline-block;">
+          ${code}
+        </span>
+      </div>
+      <p style="color: #64748b; font-size: 13px;">This code expires in 10 minutes. For your security, never share this code with anyone.</p>
+    </div>
+  `;
+
+  if (recipientEmail.includes('@')) {
+    sendRealEmail(recipientEmail, `Your Abhyas Verification Code: ${code}`, emailHtml)
       .catch(err => console.error('[EMAIL DISPATCH ERROR]', err.message));
   }
 
   res.json({
     success: true,
     delivered: true,
-    code,
     message: (method === 'mobile' || !cleanTarget.includes('@'))
       ? `Verification code dispatched to ${recipientEmail}. Check your inbox!`
       : `Verification code sent to ${cleanTarget}. Please check your inbox & spam folder.`
   });
 });
 
-app.post('/api/auth/verify-otp', (req, res) => {
-  const { target } = req.body || {};
+app.post('/api/auth/verify-otp', otpRateLimiter, (req, res) => {
+  const { target, type: expectedType } = req.body || {};
   const code = req.body?.code || req.body?.otp;
-  const cleanTarget = String(target || '').trim().toLowerCase();
-  const cleanCode = String(code || '').trim();
-
-  let record = otpStore.get(cleanTarget);
-  if (!record) {
-    const cleanDigits = cleanTarget.replace(/\D/g, '');
-    if (cleanDigits.length >= 10) {
-      record = otpStore.get(cleanDigits);
-    }
+  if (typeof target !== 'string' || (typeof code !== 'string' && typeof code !== 'number')) {
+    return res.status(400).json({ error: 'Target and verification code are required.' });
   }
+  const cleanCode = String(code).trim();
+  const { key, record } = getOtpRecord(target);
 
   if (!record) {
     return res.status(400).json({ error: 'No active code found for this account. Please request a new code.' });
   }
 
+  if (expectedType && normalizeOtpType(expectedType) !== record.type) {
+    return res.status(400).json({ error: 'Verification code does not match this flow. Please request a new code.' });
+  }
+
   if (Date.now() > record.expiresAt) {
-    otpStore.delete(cleanTarget);
+    otpStore.delete(key);
     return res.status(400).json({ error: 'Verification code has expired. Please request a new code.' });
   }
 
@@ -418,28 +545,34 @@ app.post('/api/auth/verify-otp', (req, res) => {
     return res.status(400).json({ error: 'Incorrect verification code. Please check and try again.' });
   }
 
+  // Consume single-use OTP immediately and record short-lived verification state for multi-step signup/reset
+  otpStore.delete(key);
+  if (record.type === 'signup' || record.type === 'reset-password') {
+    verifiedOtpTargets.set(key, {
+      type: record.type,
+      code: cleanCode,
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
+  }
+
   res.json({ success: true, verified: true });
 });
 
-app.post('/api/auth/login-otp', async (req, res) => {
+app.post('/api/auth/login-otp', otpRateLimiter, async (req, res) => {
   const { target } = req.body || {};
   const code = req.body?.code || req.body?.otp;
-  const cleanTarget = String(target || '').trim().toLowerCase();
-  const cleanCode = String(code || '').trim();
-
-  let record = otpStore.get(cleanTarget);
-  if (!record) {
-    const cleanDigits = cleanTarget.replace(/\D/g, '');
-    if (cleanDigits.length >= 10) {
-      record = otpStore.get(cleanDigits);
-    }
+  if (typeof target !== 'string' || (typeof code !== 'string' && typeof code !== 'number')) {
+    return res.status(400).json({ error: 'Email/mobile and OTP code are required.' });
   }
+  const cleanTarget = target.trim().toLowerCase();
+  const cleanCode = String(code).trim();
+  const { key, record } = getOtpRecord(cleanTarget);
 
-  if (!record || Date.now() > record.expiresAt || record.code !== cleanCode) {
+  if (!record || record.type !== 'login' || Date.now() > record.expiresAt || record.code !== cleanCode) {
     return res.status(401).json({ error: 'Invalid or expired OTP code.' });
   }
 
-  otpStore.delete(cleanTarget);
+  otpStore.delete(key);
 
   try {
     const lookup = buildUserLookupQueries(cleanTarget);
@@ -455,37 +588,52 @@ app.post('/api/auth/login-otp', async (req, res) => {
       return res.status(404).json({ error: 'No account found. Please sign up first.' });
     }
 
-    const token = jwt.sign({ id: user.id, role: user.role }, secret, { expiresIn: '7d' });
+    const token = jwt.sign(
+      { id: user.id, role: user.role, name: user.name, email: user.email },
+      secret,
+      { expiresIn: '7d' }
+    );
     res.json({ token, user: publicUser(user) });
   } catch (err) {
     res.status(500).json({ error: 'Login failed: ' + err.message });
   }
 });
 
-app.post('/api/auth/reset-password', async (req, res) => {
+app.post('/api/auth/reset-password', otpRateLimiter, async (req, res) => {
   const { target, newPassword } = req.body || {};
   const code = req.body?.code || req.body?.otp;
-  const cleanTarget = String(target || '').trim().toLowerCase();
+  if (typeof target !== 'string' || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Valid target and password are required.' });
+  }
+  const cleanTarget = target.trim().toLowerCase();
   const cleanCode = String(code || '').trim();
-  const cleanPass = String(newPassword || '').trim();
+  const cleanPass = newPassword.trim();
 
   if (!cleanPass || cleanPass.length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
   }
 
-  let record = otpStore.get(cleanTarget);
-  if (!record) {
-    const cleanDigits = cleanTarget.replace(/\D/g, '');
-    if (cleanDigits.length >= 10) {
-      record = otpStore.get(cleanDigits);
-    }
-  }
+  const key = canonicalOtpKey(cleanTarget);
+  const activeOtp = otpStore.get(key);
+  const preVerified = verifiedOtpTargets.get(key);
 
-  if (!record || Date.now() > record.expiresAt || record.code !== cleanCode) {
+  const validActive =
+    activeOtp &&
+    activeOtp.type === 'reset-password' &&
+    Date.now() <= activeOtp.expiresAt &&
+    activeOtp.code === cleanCode;
+  const validVerified =
+    preVerified &&
+    preVerified.type === 'reset-password' &&
+    Date.now() <= preVerified.expiresAt &&
+    preVerified.code === cleanCode;
+
+  if (!validActive && !validVerified) {
     return res.status(400).json({ error: 'Invalid or expired verification session. Please verify your OTP again.' });
   }
 
-  otpStore.delete(cleanTarget);
+  otpStore.delete(key);
+  verifiedOtpTargets.delete(key);
 
   try {
     const lookup = buildUserLookupQueries(cleanTarget);
@@ -494,10 +642,11 @@ app.post('/api/auth/reset-password', async (req, res) => {
     }
     const newHash = bcrypt.hashSync(cleanPass, 10);
 
-    const updated = await withDb(
+    const outcome = await withDb(
       async () => {
         const user = await User.findOne({ $or: lookup.mongoQueries });
-        if (!user) return false;
+        if (!user) return { found: false };
+        if (user.role === 'admin') return { forbidden: true };
         user.passwordHash = newHash;
         await user.save();
         // Also mirror to local db.json
@@ -507,21 +656,25 @@ app.post('/api/auth/reset-password', async (req, res) => {
           uInDb.passwordHash = newHash;
           writeJsonDb(db);
         }
-        return true;
+        return { found: true };
       },
       () => {
         const db = readJsonDb();
         const user = (db.users || []).find(lookup.jsonMatcher);
-        if (!user) return false;
+        if (!user) return { found: false };
+        if (user.role === 'admin') return { forbidden: true };
         user.passwordHash = newHash;
         writeJsonDb(db);
-        return true;
+        return { found: true };
       }
     );
 
-    if (!updated) return res.status(404).json({ error: 'Account not found.' });
+    if (outcome.forbidden) {
+      return res.status(403).json({ error: 'Administrator passwords cannot be reset via self-service OTP.' });
+    }
+    if (!outcome.found) return res.status(404).json({ error: 'Account not found.' });
 
-    console.log(`[AUTH PASSWORD RESET] Successfully reset password for target: ${cleanTarget}`);
+    console.log('[AUTH PASSWORD RESET] Password updated successfully.');
     res.json({ success: true, message: 'Password updated successfully! You can now sign in with your new password.' });
   } catch (err) {
     res.status(500).json({ error: 'Password update failed: ' + err.message });
@@ -531,21 +684,25 @@ app.post('/api/auth/reset-password', async (req, res) => {
 // -------------------------------------------------------------
 // Authentication & User Account Routes
 // -------------------------------------------------------------
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimiter, async (req, res) => {
     try {
         const { name, email, password, phone, mobile, gender } = req.body || {};
-        const cleanPassword = String(password || '').trim();
-        if (!name || !email || !cleanPassword || cleanPassword.length < 6) {
+        if (typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string') {
             return res.status(400).json({ error: 'Name, email, and password (6+ characters) required' });
         }
-        const normalizedEmail = String(email).trim().toLowerCase();
+        const cleanName = name.trim();
+        const normalizedEmail = email.trim().toLowerCase();
+        const cleanPassword = password.trim();
+        if (!cleanName || cleanName.length < 2 || !normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) || cleanPassword.length < 6) {
+            return res.status(400).json({ error: 'Valid name, email address, and password (6+ characters) required' });
+        }
         const cleanPhone = String(phone || mobile || '').trim();
         const hash = bcrypt.hashSync(cleanPassword, 10);
-        const isGirlName = /^(bhumika|pooja|priya|sneha|shreya|anita|sunita|radha|rani|komal|kajal|deepa|divya|aarti|jyoti|kavita|swati|neha|rupali|pranita|pratiksha|ashwini|monika|pallavi|sheetal|rohini|smita|sonali|anuradha|varsha|megha|namrata|tejaswini|manisha|shubhangi|vaishali|renuka|sayali|shital|rutuja|sakshi|tanvi|akanksha|aishwarya|ananya|diya|ishita|anushka|ria|riya|aditi)\b/i.test(String(name).trim());
-        const userGender = gender ? (gender.toLowerCase().includes('boy') ? 'boy' : 'girl') : (isGirlName ? 'girl' : 'boy');
+        const isGirlName = /^(bhumika|pooja|priya|sneha|shreya|anita|sunita|radha|rani|komal|kajal|deepa|divya|aarti|jyoti|kavita|swati|neha|rupali|pranita|pratiksha|ashwini|monika|pallavi|sheetal|rohini|smita|sonali|anuradha|varsha|megha|namrata|tejaswini|manisha|shubhangi|vaishali|renuka|sayali|shital|rutuja|sakshi|tanvi|akanksha|aishwarya|ananya|diya|ishita|anushka|ria|riya|aditi)\b/i.test(cleanName);
+        const userGender = typeof gender === 'string' && gender ? (gender.toLowerCase().includes('boy') ? 'boy' : 'girl') : (isGirlName ? 'girl' : 'boy');
         const newUser = {
-            id: Date.now().toString(),
-            name: String(name).trim(),
+            id: generateId('usr'),
+            name: cleanName,
             email: normalizedEmail,
             phone: cleanPhone,
             mobile: cleanPhone,
@@ -583,20 +740,31 @@ app.post('/api/auth/register', async (req, res) => {
         if (registered.conflict) {
             return res.status(409).json({ error: 'Email already registered' });
         }
+        verifiedOtpTargets.delete(canonicalOtpKey(normalizedEmail));
         const createdUser = registered.user;
-        const token = jwt.sign({ id: createdUser.id, role: createdUser.role }, secret, { expiresIn: '7d' });
-        console.log(`[AUTH REGISTER SUCCESS] Registered new student: ${normalizedEmail}`);
+        const token = jwt.sign(
+            { id: createdUser.id, role: createdUser.role, name: createdUser.name, email: createdUser.email },
+            secret,
+            { expiresIn: '7d' }
+        );
+        console.log(`[AUTH REGISTER SUCCESS] Registered new student: ${createdUser.id}`);
         return res.status(201).json({ token, user: publicUser(createdUser) });
     } catch (err) {
+        if (err.code === 11000) {
+            return res.status(409).json({ error: 'Email already registered' });
+        }
         res.status(500).json({ error: 'Registration failed: ' + err.message });
     }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     try {
         const { email, password } = req.body || {};
-        const rawTarget = String(email || '').trim().toLowerCase();
-        const cleanPassword = String(password || '').trim();
+        if (typeof email !== 'string' || typeof password !== 'string') {
+            return res.status(400).json({ error: 'Please enter both your email/phone and password.' });
+        }
+        const rawTarget = email.trim().toLowerCase();
+        const cleanPassword = password.trim();
         if (!rawTarget || !cleanPassword) {
             return res.status(400).json({ error: 'Please enter both your email/phone and password.' });
         }
@@ -616,19 +784,11 @@ app.post('/api/auth/login', async (req, res) => {
             return res.status(401).json({ error: 'No account found with this email or mobile number. Please check your credentials or sign up.' });
         }
 
-        // Check password comparison
+        // Check bcrypt password comparison
         let passwordMatches = false;
         if (user.passwordHash) {
             passwordMatches = bcrypt.compareSync(cleanPassword, user.passwordHash) ||
                               bcrypt.compareSync(password, user.passwordHash);
-        }
-
-        // Support ADMIN_PASSWORD environment variable fallback for admin account
-        if (!passwordMatches && user.role === 'admin') {
-            const configuredAdminPass = process.env.ADMIN_PASSWORD;
-            if (configuredAdminPass && (cleanPassword === configuredAdminPass || password === configuredAdminPass)) {
-                passwordMatches = true;
-            }
         }
 
         if (!passwordMatches) {
@@ -645,7 +805,11 @@ app.post('/api/auth/login', async (req, res) => {
         console.log(`[AUTH LOGIN SUCCESS] User ID: ${user.id} | Role: ${user.role} | Storage: ${isDbMongo() ? 'mongodb' : 'local-json'}`);
 
         res.json({
-            token: jwt.sign({ id: user.id, role: user.role }, secret, { expiresIn: '7d' }),
+            token: jwt.sign(
+                { id: user.id, role: user.role, name: user.name, email: user.email },
+                secret,
+                { expiresIn: '7d' }
+            ),
             user: publicUser(user)
         });
     } catch (err) {
@@ -662,13 +826,13 @@ app.get(['/api/me', '/api/users/me'], auth(), async (req, res) => {
         );
         if (!u) return res.status(404).json({ error: 'User not found' });
 
-        // Authoritative synchronization with Subscription collection
+        // Authoritative synchronization with Subscription collection (MongoDB active)
         try {
-            if (Subscription) {
+            if (isDbMongo() && Subscription) {
                 const now = new Date();
                 const activeSub = await Subscription.findOne({
                     userId: u.id,
-                    status: 'active',
+                    status: { $in: ['active', 'cancellation_scheduled'] },
                     expiryDate: { $gt: now }
                 }).sort({ expiryDate: -1 });
 
@@ -683,6 +847,7 @@ app.get(['/api/me', '/api/users/me'], auth(), async (req, res) => {
                 } else {
                     if (u.subscriptionTier && u.subscriptionTier !== 'free') {
                         u.subscriptionTier = 'free';
+                        u.subscriptionPlan = '';
                         u.subscriptionExpiresAt = '';
                         await u.save?.().catch(() => {});
                     }
@@ -742,10 +907,10 @@ app.patch(['/api/me', '/api/users/me'], auth(), async (req, res) => {
                     return res.status(400).json({ error: 'Enter a valid email address' });
                 }
 
-                const existing = await User.findOne({
-                    email: normalizedEmail,
-                    id: { $ne: req.user.id }
-                });
+                const existing = await withDb(
+                    () => User.findOne({ email: normalizedEmail, id: { $ne: req.user.id } }),
+                    () => (readJsonDb().users || []).find(x => (x.email || '').toLowerCase() === normalizedEmail && x.id !== req.user.id)
+                );
 
                 if (existing) {
                     return res.status(409).json({ error: 'Email already registered' });
@@ -759,6 +924,7 @@ app.patch(['/api/me', '/api/users/me'], auth(), async (req, res) => {
                     return res.status(400).json({ error: 'Enter a valid phone number' });
                 }
                 updates.phone = trimmed;
+                updates.mobile = trimmed;
             }
 
             if (field === 'examTarget') {
@@ -776,17 +942,44 @@ app.patch(['/api/me', '/api/users/me'], auth(), async (req, res) => {
             }
         }
 
-        const user = await User.findOneAndUpdate(
-            { id: req.user.id },
-            { $set: updates },
-            { new: true, runValidators: true }
+        const user = await withDb(
+            async () => {
+                const mongoUpdates = { ...updates };
+                delete mongoUpdates.mobile;
+                const doc = await User.findOneAndUpdate(
+                    { id: req.user.id },
+                    { $set: mongoUpdates },
+                    { returnDocument: 'after', runValidators: true }
+                );
+                if (doc && (updates.email || updates.name) && Subscription) {
+                    const subSet = {};
+                    if (updates.email) subSet.userEmail = updates.email;
+                    if (updates.name) subSet.userName = updates.name;
+                    await Subscription.updateMany({ userId: req.user.id }, { $set: subSet }).catch(() => {});
+                }
+                const db = readJsonDb();
+                const uInDb = (db.users || []).find(x => x.id === req.user.id);
+                if (uInDb) {
+                    Object.assign(uInDb, updates);
+                    writeJsonDb(db);
+                }
+                return doc ? publicUser(doc) : null;
+            },
+            () => {
+                const db = readJsonDb();
+                const uInDb = (db.users || []).find(x => x.id === req.user.id);
+                if (!uInDb) return null;
+                Object.assign(uInDb, updates);
+                writeJsonDb(db);
+                return publicUser(uInDb);
+            }
         );
 
         if (!user) {
             return res.status(404).json({ error: 'User not found' });
         }
 
-        return res.json({ user: publicUser(user) });
+        return res.json({ user });
     } catch (err) {
         if (err.code === 11000) {
             return res.status(409).json({ error: 'Email already registered' });
@@ -797,25 +990,46 @@ app.patch(['/api/me', '/api/users/me'], auth(), async (req, res) => {
     }
 });
 
-// Self account deletion
+// Self account deletion with cascade cleanup
 app.delete(['/api/users/me', '/api/me'], auth(), async (req, res) => {
     try {
+        const uid = req.user.id;
         const deleted = await withDb(
             async () => {
-                const u = await User.findOneAndDelete({ id: req.user.id });
+                const u = await User.findOneAndDelete({ id: uid });
+                if (u) {
+                    await Promise.allSettled([
+                        Plan.deleteMany({ userId: uid }),
+                        Session.deleteMany({ userId: uid }),
+                        TopicProgress.deleteMany({ userId: uid }),
+                        Ticket.deleteMany({ userId: uid }),
+                        Subscription.updateMany(
+                            { userId: uid, status: { $in: ['active', 'cancellation_scheduled'] } },
+                            { $set: { status: 'cancelled', notes: 'User account deleted' } }
+                        )
+                    ]);
+                }
                 const db = readJsonDb();
-                const idx = (db.users || []).findIndex(x => x.id === req.user.id);
+                const idx = (db.users || []).findIndex(x => x.id === uid);
                 if (idx !== -1) {
                     db.users.splice(idx, 1);
-                    writeJsonDb(db);
                 }
+                db.plans = (db.plans || []).filter(p => p.userId !== uid);
+                db.sessions = (db.sessions || []).filter(s => s.userId !== uid);
+                db.topicProgress = (db.topicProgress || []).filter(tp => tp.userId !== uid);
+                db.tickets = (db.tickets || []).filter(t => t.userId !== uid);
+                writeJsonDb(db);
                 return !!u;
             },
             () => {
                 const db = readJsonDb();
-                const idx = (db.users || []).findIndex(x => x.id === req.user.id);
+                const idx = (db.users || []).findIndex(x => x.id === uid);
                 if (idx === -1) return false;
                 db.users.splice(idx, 1);
+                db.plans = (db.plans || []).filter(p => p.userId !== uid);
+                db.sessions = (db.sessions || []).filter(s => s.userId !== uid);
+                db.topicProgress = (db.topicProgress || []).filter(tp => tp.userId !== uid);
+                db.tickets = (db.tickets || []).filter(t => t.userId !== uid);
                 writeJsonDb(db);
                 return true;
             }
@@ -878,8 +1092,8 @@ app.get('/api/subjects', auth(), async (req, res) => {
                 return db.subjects;
             }
         );
-        const filtered = (subjects || CANONICAL_SUBJECTS).filter(s => s && s.id && (String(s.id).startsWith('upsc-') || String(s.id).startsWith('mpsc-')));
-        res.json(filtered.length > 0 ? filtered : CANONICAL_SUBJECTS);
+        const list = (subjects && subjects.length > 0) ? subjects : CANONICAL_SUBJECTS;
+        res.json(list);
     } catch (err) {
         res.json(CANONICAL_SUBJECTS);
     }
@@ -903,15 +1117,20 @@ app.get('/api/plan', auth(), async (req, res) => {
 app.post('/api/plan', auth(), async (req, res) => {
     try {
         const { title, minutes, date, subjectId, priority, exam } = req.body || {};
-        if (!title || !Number.isFinite(Number(minutes)) || Number(minutes) <= 0) {
-            return res.status(400).json({ error: 'Title and positive minutes required' });
+        const cleanTitle = typeof title === 'string' ? title.trim() : '';
+        const numMins = Number(minutes);
+        if (!cleanTitle || !Number.isFinite(numMins) || numMins <= 0 || numMins > 1440) {
+            return res.status(400).json({ error: 'Valid title and minutes (1-1440) required' });
         }
+        const planDate = (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim()))
+            ? date.trim()
+            : getLocalIstDateStr();
         const newPlan = {
-            id: Date.now().toString(),
+            id: generateId('pln'),
             userId: req.user.id,
-            title,
-            minutes: Number(minutes),
-            date: date || new Date().toISOString().slice(0, 10),
+            title: cleanTitle,
+            minutes: numMins,
+            date: planDate,
             subjectId: subjectId || null,
             priority: priority || 'Medium',
             exam: exam || (String(subjectId || '').startsWith('mpsc') ? 'MPSC' : 'UPSC'),
@@ -942,17 +1161,41 @@ app.post('/api/plan', auth(), async (req, res) => {
 
 app.patch('/api/plan/:id', auth(), async (req, res) => {
     try {
+        const updates = {};
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'done')) {
+            updates.done = !!req.body.done;
+        }
+        if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+            updates.title = req.body.title.trim();
+        }
+        if (req.body?.minutes !== undefined) {
+            const m = Number(req.body.minutes);
+            if (!Number.isFinite(m) || m <= 0 || m > 1440) {
+                return res.status(400).json({ error: 'Minutes must be 1-1440' });
+            }
+            updates.minutes = m;
+        }
+        if (typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date.trim())) {
+            updates.date = req.body.date.trim();
+        }
+        if (typeof req.body?.priority === 'string' && req.body.priority.trim()) {
+            updates.priority = req.body.priority.trim();
+        }
+        if (Object.keys(updates).length === 0) {
+            return res.status(400).json({ error: 'No valid plan fields provided' });
+        }
+
         const result = await withDb(
             async () => {
                 const x = await Plan.findOneAndUpdate(
                     { id: req.params.id, userId: req.user.id },
-                    { $set: { done: !!req.body.done } },
+                    { $set: updates },
                     { returnDocument: 'after' }
                 );
                 const db = readJsonDb();
                 const item = (db.plans || []).find(p => p.id === req.params.id && p.userId === req.user.id);
                 if (item) {
-                    item.done = !!req.body.done;
+                    Object.assign(item, updates);
                     writeJsonDb(db);
                 }
                 return x ? cleanDoc(x) : item;
@@ -961,7 +1204,7 @@ app.patch('/api/plan/:id', auth(), async (req, res) => {
                 const db = readJsonDb();
                 const item = (db.plans || []).find(p => p.id === req.params.id && p.userId === req.user.id);
                 if (!item) return null;
-                item.done = !!req.body.done;
+                Object.assign(item, updates);
                 writeJsonDb(db);
                 return item;
             }
@@ -1008,7 +1251,7 @@ app.delete('/api/plan/:id', auth(), async (req, res) => {
 app.get('/api/topic-progress', auth(), async (req, res) => {
     try {
         const list = await withDb(
-            async () => (await mongoose.connection.collection('topicProgress').find({ userId: req.user.id }).toArray()).map(cleanDoc),
+            async () => (await TopicProgress.find({ userId: req.user.id }).lean()).map(cleanDoc),
             () => (readJsonDb().topicProgress || []).filter(item => item.userId === req.user.id)
         );
         res.json(list);
@@ -1020,16 +1263,21 @@ app.get('/api/topic-progress', auth(), async (req, res) => {
 const handleTopicProgressUpdate = async (req, res) => {
     const allowedStatuses = ['Not Started', 'In Progress', 'Completed', 'To Revise'];
     const { status, subjectId, targetDate, timeSpentMinutes, revisionCount, completionPercentage } = req.body || {};
+    const topicId = String(req.params.topicId || '').trim();
+    if (!topicId) {
+        return res.status(400).json({ error: 'Topic ID is required' });
+    }
     if (!allowedStatuses.includes(status)) {
         return res.status(400).json({ error: 'Invalid topic status' });
     }
-    const topicId = req.params.topicId;
+    const safeMinutes = Math.max(0, Number(timeSpentMinutes) || 0);
+    const safeRevisions = Math.max(0, Number(revisionCount) || 0);
     const updateFields = {
         status,
         subjectId: subjectId || null,
         targetDate: targetDate || null,
-        timeSpentMinutes: Number(timeSpentMinutes) || 0,
-        revisionCount: Number(revisionCount) || 0,
+        timeSpentMinutes: safeMinutes,
+        revisionCount: safeRevisions,
         completionPercentage: completionPercentage !== undefined
             ? Math.max(0, Math.min(100, Number(completionPercentage) || 0))
             : (status === 'Completed' ? 100 : status === 'In Progress' ? 50 : status === 'To Revise' ? 75 : 0),
@@ -1037,21 +1285,21 @@ const handleTopicProgressUpdate = async (req, res) => {
     };
 
     try {
+        const newEntryId = generateId('tp');
         const result = await withDb(
             async () => {
-                await mongoose.connection.collection('topicProgress').updateOne(
+                const saved = await TopicProgress.findOneAndUpdate(
                     { userId: req.user.id, topicId },
-                    { $set: updateFields, $setOnInsert: { id: Date.now().toString(), userId: req.user.id, topicId } },
-                    { upsert: true }
+                    { $set: updateFields, $setOnInsert: { id: newEntryId, userId: req.user.id, topicId } },
+                    { upsert: true, returnDocument: 'after', runValidators: true }
                 );
-                const saved = await mongoose.connection.collection('topicProgress').findOne({ userId: req.user.id, topicId });
                 const db = readJsonDb();
                 db.topicProgress = db.topicProgress || [];
                 let item = db.topicProgress.find(entry => entry.userId === req.user.id && entry.topicId === topicId);
                 if (item) {
                     Object.assign(item, updateFields);
                 } else {
-                    db.topicProgress.push({ id: Date.now().toString(), userId: req.user.id, topicId, ...updateFields });
+                    db.topicProgress.push({ id: newEntryId, userId: req.user.id, topicId, ...updateFields });
                 }
                 writeJsonDb(db);
                 return cleanDoc(saved);
@@ -1063,7 +1311,7 @@ const handleTopicProgressUpdate = async (req, res) => {
                 if (item) {
                     Object.assign(item, updateFields);
                 } else {
-                    item = { id: Date.now().toString(), userId: req.user.id, topicId, ...updateFields };
+                    item = { id: newEntryId, userId: req.user.id, topicId, ...updateFields };
                     db.topicProgress.push(item);
                 }
                 writeJsonDb(db);
@@ -1100,24 +1348,48 @@ app.get('/api/sessions', auth(), async (req, res) => {
 
 app.post('/api/sessions', auth(), async (req, res) => {
     try {
-        const { subjectId, minutes, mode, focusScore, startedAt, durationSeconds } = req.body || {};
+        const { subjectId, minutes, mode, focusScore, startedAt, durationSeconds, activity, note, clientSessionId } = req.body || {};
         const m = Number(minutes);
         if (!Number.isFinite(m) || m <= 0 || m > 1440) {
-            return res.status(400).json({ error: 'Minutes must be 1â€“1440' });
+            return res.status(400).json({ error: 'Minutes must be 1–1440' });
         }
-        const validStartedAt = (startedAt && !isNaN(new Date(startedAt).getTime()))
-            ? new Date(startedAt).toISOString()
-            : new Date().toISOString();
+        let validStartedAt = new Date().toISOString();
+        if (startedAt) {
+            const parsedStart = new Date(startedAt);
+            if (isNaN(parsedStart.getTime())) {
+                return res.status(400).json({ error: 'Invalid startedAt timestamp' });
+            }
+            if (parsedStart.getTime() > Date.now() + 5 * 60 * 1000) {
+                return res.status(400).json({ error: 'Session start time cannot be in the future' });
+            }
+            validStartedAt = parsedStart.toISOString();
+        }
+        const cleanClientId = typeof clientSessionId === 'string' && clientSessionId.trim() ? clientSessionId.trim() : null;
+        if (cleanClientId) {
+            const existing = await withDb(
+                () => Session.findOne({ userId: req.user.id, clientSessionId: cleanClientId }).lean(),
+                () => (readJsonDb().sessions || []).find(s => s.userId === req.user.id && s.clientSessionId === cleanClientId)
+            );
+            if (existing) {
+                return res.status(200).json(cleanDoc(existing));
+            }
+        }
         const sec = Number(durationSeconds);
         const validDurationSeconds = Number.isFinite(sec) && sec > 0 ? sec : m * 60;
+        const parsedFocus = focusScore !== undefined && focusScore !== null && Number.isFinite(Number(focusScore))
+            ? Math.min(100, Math.max(0, Number(focusScore)))
+            : 90;
         const newSession = {
-            id: Date.now().toString(),
+            id: generateId('ses'),
             userId: req.user.id,
             subjectId: subjectId || null,
             minutes: m,
             durationSeconds: validDurationSeconds,
             mode: mode || 'Pomodoro',
-            focusScore: Math.min(100, Math.max(0, Number(focusScore) || 90)),
+            focusScore: parsedFocus,
+            activity: typeof activity === 'string' ? activity.trim().slice(0, 120) : '',
+            note: typeof note === 'string' ? note.trim().slice(0, 500) : '',
+            clientSessionId: cleanClientId,
             startedAt: validStartedAt
         };
         const created = await withDb(
@@ -1170,7 +1442,9 @@ app.patch('/api/notifications/:id/read', auth(), async (req, res) => {
                     { returnDocument: 'after' }
                 );
                 const db = readJsonDb();
-                const it = (db.notifications || []).find(n => n.id === req.params.id);
+                const it = (db.notifications || []).find(
+                    itemNote => itemNote.id === req.params.id && (itemNote.userId === 'all' || itemNote.userId === req.user.id)
+                );
                 if (it) {
                     it.readBy = it.readBy || [];
                     if (!it.readBy.includes(req.user.id)) it.readBy.push(req.user.id);
@@ -1180,7 +1454,9 @@ app.patch('/api/notifications/:id/read', auth(), async (req, res) => {
             },
             () => {
                 const db = readJsonDb();
-                const it = (db.notifications || []).find(n => n.id === req.params.id);
+                const it = (db.notifications || []).find(
+                    itemNote => itemNote.id === req.params.id && (itemNote.userId === 'all' || itemNote.userId === req.user.id)
+                );
                 if (!it) return null;
                 it.readBy = it.readBy || [];
                 if (!it.readBy.includes(req.user.id)) it.readBy.push(req.user.id);
@@ -1260,7 +1536,8 @@ app.patch('/api/tickets/:id', auth(), async (req, res) => {
         const updated = await withDb(
             async () => {
                 const ticket = await Ticket.findOne({ id: req.params.id, userId: req.user.id });
-                if (!ticket) return null;
+                if (!ticket) return { notFound: true };
+                if (ticket.status === 'Resolved') return { resolved: true };
                 if (type) ticket.type = type;
                 if (subject && subject.trim()) ticket.subject = subject.trim();
                 if (message && message.trim()) ticket.message = message.trim();
@@ -1276,23 +1553,25 @@ app.patch('/api/tickets/:id', auth(), async (req, res) => {
                     t.updatedAt = now;
                     writeJsonDb(db);
                 }
-                return cleanDoc(ticket);
+                return { ticket: cleanDoc(ticket) };
             },
             () => {
                 const db = readJsonDb();
                 db.tickets = db.tickets || [];
                 const t = db.tickets.find(item => item.id === req.params.id && item.userId === req.user.id);
-                if (!t) return null;
+                if (!t) return { notFound: true };
+                if (t.status === 'Resolved') return { resolved: true };
                 if (type) t.type = type;
                 if (subject && subject.trim()) t.subject = subject.trim();
                 if (message && message.trim()) t.message = message.trim();
                 t.updatedAt = now;
                 writeJsonDb(db);
-                return t;
+                return { ticket: t };
             }
         );
-        if (!updated) return res.status(404).json({ error: 'Ticket not found' });
-        res.json(updated);
+        if (updated.notFound) return res.status(404).json({ error: 'Ticket not found' });
+        if (updated.resolved) return res.status(400).json({ error: 'Resolved tickets cannot be edited' });
+        res.json(updated.ticket);
     } catch (err) {
         res.status(500).json({ error: 'Failed to update ticket' });
     }
@@ -1339,24 +1618,33 @@ app.get('/api/analytics', auth(), async (req, res) => {
     try {
         const sessions = await withDb(
             () => Session.find({ userId: req.user.id }).sort({ startedAt: 1 }).lean(),
-            () => (readJsonDb().sessions || []).filter(s => s.userId === req.user.id)
+            () => (readJsonDb().sessions || [])
+                .filter(s => s.userId === req.user.id)
+                .sort((a, b) => String(a.startedAt || '').localeCompare(String(b.startedAt || '')))
         );
         const minutes = sessions.reduce((a, x) => a + (Number(x.minutes) || 0), 0);
         const focus = sessions.length
             ? Math.round(sessions.reduce((a, x) => a + (Number(x.focusScore) || 0), 0) / sessions.length)
             : 0;
 
-        // Generate the last 30 UTC calendar days, including zero-study days.
-        const now = new Date();
-        const today = new Date(Date.UTC(
-            now.getUTCFullYear(),
-            now.getUTCMonth(),
-            now.getUTCDate()
-        ));
+        // Default to IST (UTC+05:30); allow valid tzOffsetMinutes override if supplied
+        const rawOffset = Number(req.query?.tzOffsetMinutes);
+        const shiftMinutes = Number.isFinite(rawOffset) && rawOffset >= -840 && rawOffset <= 720
+            ? -rawOffset
+            : 330;
+        const toDateKey = (input) => {
+            const d = new Date(input);
+            if (isNaN(d.getTime())) return '';
+            return new Date(d.getTime() + shiftMinutes * 60 * 1000).toISOString().slice(0, 10);
+        };
+
+        const todayKey = toDateKey(Date.now());
+        const [ty, tm, td] = todayKey.split('-').map(Number);
+        const todayCursor = new Date(Date.UTC(ty, tm - 1, td));
 
         const daily = Array.from({ length: 30 }, (_, index) => {
-            const date = new Date(today);
-            date.setUTCDate(today.getUTCDate() - (29 - index));
+            const date = new Date(todayCursor);
+            date.setUTCDate(todayCursor.getUTCDate() - (29 - index));
 
             return {
                 date: date.toISOString().slice(0, 10),
@@ -1368,27 +1656,23 @@ app.get('/api/analytics', auth(), async (req, res) => {
             daily.map(day => [day.date, day])
         );
 
-        // Add all sessions from each day together.
+        const studiedDates = new Set();
         for (const session of sessions) {
-            const date = (session.startedAt || '').slice(0, 10);
+            const date = toDateKey(session.startedAt);
+            if (!date) continue;
             const day = dailyByDate.get(date);
-
             if (day) {
                 day.minutes += Number(session.minutes) || 0;
             }
+            if ((Number(session.minutes) || 0) > 0 || (Number(session.durationSeconds) || 0) >= 60) {
+                studiedDates.add(date);
+            }
         }
 
-        const studiedDates = new Set(
-            sessions
-                .filter(session => Number(session.minutes) > 0)
-                .map(session => (session.startedAt || '').slice(0, 10))
-                .filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date))
-        );
-
-        // Current streak: count consecutive study days, starting today
+        // Current streak: count consecutive local study days, starting today
         // or yesterday if no session has been recorded today.
         let currentStreak = 0;
-        const streakCursor = new Date(today);
+        const streakCursor = new Date(todayCursor);
 
         if (!studiedDates.has(streakCursor.toISOString().slice(0, 10))) {
             streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
@@ -1402,22 +1686,85 @@ app.get('/api/analytics', auth(), async (req, res) => {
         const daysStudiedLast30 = daily.filter(day => day.minutes > 0).length;
 
         res.json({
-    sessionCount: sessions.length,
-    totalMinutes: minutes,
-    averageFocus: focus,
-    currentStreak,
-    daysStudiedLast30,
-    daily,
-    weekly: sessions.slice(-7).map(s => ({
-        date: (s.startedAt || '').slice(0, 10),
-        minutes: Number(s.minutes) || 0
-    }))
-});
+            sessionCount: sessions.length,
+            totalMinutes: minutes,
+            averageFocus: focus,
+            currentStreak,
+            daysStudiedLast30,
+            daily,
+            weekly: daily.slice(-7)
+        });
     } catch (err) {
         console.error('Failed to calculate analytics:', err);
         res.status(500).json({
             error: 'Failed to calculate analytics'
         });
+    }
+});
+
+// -------------------------------------------------------------
+// Abhyas Mitra AI Companion Route
+// -------------------------------------------------------------
+app.post('/api/mitra/chat', async (req, res) => {
+    try {
+        let userContext = null;
+        let sessions = [];
+        let plans = [];
+        let topicProgress = [];
+
+        const authHeader = req.headers.authorization || '';
+        const tokenStr = authHeader.replace(/^Bearer /i, '').trim();
+        if (tokenStr) {
+            try {
+                const decoded = jwt.verify(tokenStr, secret);
+                userContext = await withDb(
+                    () => User.findOne({ id: decoded.id }, '-passwordHash').lean(),
+                    () => (readJsonDb().users || []).find(u => u.id === decoded.id)
+                );
+                if (userContext) {
+                    const uid = userContext.id;
+                    const loaded = await withDb(
+                        async () => Promise.all([
+                            Session.find({ userId: uid }).lean(),
+                            Plan.find({ userId: uid }).lean(),
+                            TopicProgress.find({ userId: uid }).lean()
+                        ]),
+                        () => {
+                            const db = readJsonDb();
+                            return [
+                                (db.sessions || []).filter(s => s.userId === uid),
+                                (db.plans || []).filter(p => p.userId === uid),
+                                (db.topicProgress || []).filter(tp => tp.userId === uid)
+                            ];
+                        }
+                    );
+                    [sessions, plans, topicProgress] = loaded;
+                }
+            } catch {}
+        }
+
+        const { message = '', lang = 'en', geminiKey = null, stats = {} } = req.body || {};
+        if (typeof message !== 'string' || !message.trim()) {
+            return res.status(400).json({ error: 'Message is required' });
+        }
+
+        const result = await processMitraMessage({
+            message: message.trim(),
+            lang,
+            user: userContext,
+            geminiKey,
+            sessions: sessions.length ? sessions : (Array.isArray(stats?.sessions) ? stats.sessions : []),
+            plans: plans.length ? plans : (Array.isArray(stats?.plans) ? stats.plans : []),
+            topicProgress: topicProgress.length ? topicProgress : (Array.isArray(stats?.topicProgress) ? stats.topicProgress : [])
+        });
+
+        return res.json({
+            ...result,
+            reply: result?.text || result?.reply || ''
+        });
+    } catch (err) {
+        console.error('[Mitra Chat Error]', err.message);
+        return res.status(500).json({ error: 'Failed to generate Abhyas Mitra reply' });
     }
 });
 
@@ -1429,18 +1776,19 @@ app.get('/api/admin/overview', auth('admin'), async (req, res) => {
     try {
         const data = await withDb(
             async () => {
-                const [totalUsers, students, totalSubjects, sessions] = await Promise.all([
+                const [totalUsers, students, totalSubjects, sessionsCount, agg] = await Promise.all([
                     User.countDocuments(),
                     User.countDocuments({ role: 'student' }),
                     Subject.countDocuments(),
-                    Session.find().lean()
+                    Session.countDocuments(),
+                    Session.aggregate([{ $group: { _id: null, total: { $sum: '$minutes' } } }])
                 ]);
                 return {
                     users: students,
                     totalAccounts: totalUsers,
                     subjects: totalSubjects,
-                    sessions: sessions.length,
-                    minutes: sessions.reduce((a, s) => a + s.minutes, 0)
+                    sessions: sessionsCount,
+                    minutes: Number(agg?.[0]?.total) || 0
                 };
             },
             () => {
@@ -1482,8 +1830,7 @@ app.get('/api/admin/subjects', auth('admin'), async (req, res) => {
             async () => (await Subject.find().lean()).map(cleanDoc),
             () => readJsonDb().subjects || []
         );
-        const filtered = (subjects || []).filter(s => s && s.id && (String(s.id).startsWith('upsc-') || String(s.id).startsWith('mpsc-')));
-        res.json(filtered);
+        res.json(subjects || []);
     } catch (err) {
         res.status(500).json({ error: 'Failed to fetch subjects' });
     }
@@ -1491,13 +1838,17 @@ app.get('/api/admin/subjects', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/subjects', auth('admin'), async (req, res) => {
     try {
-        const { name, paper, topics } = req.body || {};
-        if (!name) return res.status(400).json({ error: 'Name required' });
+        const { name, paper, topics, exam } = req.body || {};
+        const cleanName = typeof name === 'string' ? name.trim() : '';
+        if (!cleanName) return res.status(400).json({ error: 'Subject name is required' });
+        const cleanExam = String(exam || '').trim().toUpperCase() === 'MPSC' ? 'MPSC' : 'UPSC';
+        const idPrefix = cleanExam === 'MPSC' ? 'mpsc' : 'upsc';
         const x = {
-            id: Date.now().toString(),
-            name,
-            paper: paper || 'GS Paper II',
-            topics: Number(topics) || 0,
+            id: generateId(idPrefix),
+            name: cleanName,
+            exam: cleanExam,
+            paper: (typeof paper === 'string' && paper.trim()) ? paper.trim() : 'GS Paper II',
+            topics: Math.max(0, Number(topics) || 0),
             completed: 0
         };
         const created = await withDb(
@@ -1594,21 +1945,27 @@ app.get('/api/admin/tickets', auth('admin'), async (req, res) => {
 app.patch('/api/admin/tickets/:id', auth('admin'), async (req, res) => {
     try {
         const { status, reply } = req.body || {};
+        const allowedStatuses = ['Open', 'In Progress', 'Resolved'];
+        if (status && !allowedStatuses.includes(status)) {
+            return res.status(400).json({ error: 'Invalid ticket status' });
+        }
         const now = new Date().toISOString();
+        const replyObj = (reply && String(reply).trim()) ? {
+            id: generateId('rpl'),
+            sender: 'admin',
+            adminId: req.user.id,
+            adminName: req.user.name || 'Admin Support',
+            message: String(reply).trim(),
+            createdAt: now
+        } : null;
+
         const updatedTicket = await withDb(
             async () => {
                 const ticket = await Ticket.findOne({ id: req.params.id });
                 if (!ticket) return null;
                 if (status) ticket.status = status;
-                if (reply && String(reply).trim()) {
-                    ticket.replies.push({
-                        id: Date.now().toString(),
-                        sender: 'admin',
-                        adminId: req.user.id,
-                        adminName: req.user.name || 'Admin Support',
-                        message: String(reply).trim(),
-                        createdAt: now
-                    });
+                if (replyObj) {
+                    ticket.replies.push(replyObj);
                 }
                 ticket.updatedAt = now;
                 await ticket.save();
@@ -1618,15 +1975,8 @@ app.patch('/api/admin/tickets/:id', auth('admin'), async (req, res) => {
                 if (t) {
                     if (status) t.status = status;
                     t.replies = t.replies || [];
-                    if (reply && String(reply).trim()) {
-                        t.replies.push({
-                            id: Date.now().toString(),
-                            sender: 'admin',
-                            adminId: req.user.id,
-                            adminName: req.user.name || 'Admin Support',
-                            message: String(reply).trim(),
-                            createdAt: now
-                        });
+                    if (replyObj) {
+                        t.replies.push(replyObj);
                     }
                     t.updatedAt = now;
                     writeJsonDb(db);
@@ -1640,15 +1990,8 @@ app.patch('/api/admin/tickets/:id', auth('admin'), async (req, res) => {
                 if (!t) return null;
                 if (status) t.status = status;
                 t.replies = t.replies || [];
-                if (reply && String(reply).trim()) {
-                    t.replies.push({
-                        id: Date.now().toString(),
-                        sender: 'admin',
-                        adminId: req.user.id,
-                        adminName: req.user.name || 'Admin Support',
-                        message: String(reply).trim(),
-                        createdAt: now
-                    });
+                if (replyObj) {
+                    t.replies.push(replyObj);
                 }
                 t.updatedAt = now;
                 writeJsonDb(db);
@@ -1675,14 +2018,16 @@ app.patch('/api/admin/tickets/:id', auth('admin'), async (req, res) => {
 
 app.post('/api/admin/notifications', auth('admin'), async (req, res) => {
     try {
-        if (!req.body.title || !req.body.message) {
+        const cleanTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+        const cleanMsg = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+        if (!cleanTitle || !cleanMsg) {
             return res.status(400).json({ error: 'Title and message required' });
         }
         const x = {
-            id: Date.now().toString(),
+            id: generateId('ntf'),
             userId: 'all',
-            title: req.body.title,
-            message: req.body.message,
+            title: cleanTitle,
+            message: cleanMsg,
             readBy: [],
             createdAt: new Date().toISOString()
         };
@@ -1709,6 +2054,37 @@ app.post('/api/admin/notifications', auth('admin'), async (req, res) => {
     }
 });
 
+app.delete('/api/admin/notifications/:id', auth('admin'), async (req, res) => {
+    try {
+        const ok = await withDb(
+            async () => {
+                const removed = await Notification.findOneAndDelete({ id: req.params.id });
+                const db = readJsonDb();
+                db.notifications = db.notifications || [];
+                const idx = db.notifications.findIndex(n => n.id === req.params.id);
+                if (idx !== -1) {
+                    db.notifications.splice(idx, 1);
+                    writeJsonDb(db);
+                }
+                return !!removed || idx !== -1;
+            },
+            () => {
+                const db = readJsonDb();
+                db.notifications = db.notifications || [];
+                const idx = db.notifications.findIndex(n => n.id === req.params.id);
+                if (idx === -1) return false;
+                db.notifications.splice(idx, 1);
+                writeJsonDb(db);
+                return true;
+            }
+        );
+        if (!ok) return res.status(404).json({ error: 'Announcement not found' });
+        res.json({ ok: true, id: req.params.id });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to delete announcement' });
+    }
+});
+
 // -------------------------------------------------------------
 // Premium Subscription & Payment Management APIs
 // -------------------------------------------------------------
@@ -1723,6 +2099,13 @@ app.use('/api', (req, res, next) => {
   }
   next();
 }, premiumRoutes);
+
+app.use('/api', (req, res) => {
+  res.status(404).json({
+    success: false,
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+  });
+});
 
 // Server Initialization
 // -------------------------------------------------------------

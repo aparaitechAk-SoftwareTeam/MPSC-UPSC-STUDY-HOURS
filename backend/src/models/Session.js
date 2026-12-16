@@ -37,6 +37,21 @@ const sessionSchema = new mongoose.Schema(
       min: 0,
       max: 100
     },
+    activity: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    note: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    clientSessionId: {
+      type: String,
+      default: null,
+      index: true
+    },
     startedAt: {
       type: String,
       required: true

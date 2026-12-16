@@ -18,6 +18,14 @@ import { getTranslation } from './translations';
 const SUPPORT_EMAIL =
   process.env.EXPO_PUBLIC_SUPPORT_EMAIL || 'support@abhyas.local';
 
+function showTicketNotice(title, msg) {
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+    window.alert(`${title}\n\n${msg}`);
+  } else {
+    Alert.alert(title, msg);
+  }
+}
+
 const REQUEST_TYPES = [
   {
     id: 'General Support',
@@ -148,10 +156,13 @@ export default function TicketSupportScreen({
       setTickets(userTickets);
       setBackendSupported(true);
     } catch (err) {
-      // If endpoint doesn't exist (e.g. 404), report honest capability limitation
-      setBackendSupported(false);
+      const msg = String(err?.message || '');
+      const isNotFound = msg.includes('404') || msg.toLowerCase().includes('not found');
+      setBackendSupported(!isNotFound);
       setTicketsError(
-        'The backend support ticket service (/api/tickets) is not yet available on this server.'
+        isNotFound
+          ? 'The backend support ticket service (/api/tickets) is not yet available on this server.'
+          : (msg || 'Unable to load your support tickets right now. Please try again.')
       );
     } finally {
       setLoadingTickets(false);
@@ -161,12 +172,12 @@ export default function TicketSupportScreen({
   // ────────── 1. CREATE TICKET ──────────
   async function handleSubmitTicket() {
     if (!selectedType) {
-      Alert.alert('Category Required', 'Please select a request category.');
+      showTicketNotice('Category Required', 'Please select a request category.');
       return;
     }
 
     if (!message.trim()) {
-      Alert.alert(
+      showTicketNotice(
         'Message Required',
         'Please describe your inquiry, question, or issue in detail.'
       );
@@ -201,17 +212,25 @@ export default function TicketSupportScreen({
       // Refresh ticket list and switch to list tab so user sees their new ticket
       await fetchMyTickets();
 
-      Alert.alert(
-        'Ticket Submitted',
-        `Your support request has been received. Ticket reference: #${ticketId}`,
-        [
-          {
-            text: 'View My Tickets',
-            onPress: () => setActiveSubTab('list')
-          },
-          { text: 'OK' }
-        ]
-      );
+      if (Platform.OS === 'web') {
+        showTicketNotice(
+          'Ticket Submitted',
+          `Your support request has been received. Ticket reference: #${ticketId}`
+        );
+        setActiveSubTab('list');
+      } else {
+        Alert.alert(
+          'Ticket Submitted',
+          `Your support request has been received. Ticket reference: #${ticketId}`,
+          [
+            {
+              text: 'View My Tickets',
+              onPress: () => setActiveSubTab('list')
+            },
+            { text: 'OK' }
+          ]
+        );
+      }
     } catch (err) {
       // On failure: Preserve user message so they never lose their inputs
       const errorMsg =
@@ -221,17 +240,24 @@ export default function TicketSupportScreen({
 
       setSubmitError(errorMsg);
 
-      Alert.alert(
-        'Submission Incomplete',
-        `${errorMsg}\n\nYour message is preserved below. You can also reach our support team directly at ${SUPPORT_EMAIL}.`,
-        [
-          {
-            text: 'Email Support Directly',
-            onPress: () => Linking.openURL(`mailto:${SUPPORT_EMAIL}`)
-          },
-          { text: 'Keep Message', style: 'cancel' }
-        ]
-      );
+      if (Platform.OS === 'web') {
+        showTicketNotice(
+          'Submission Incomplete',
+          `${errorMsg}\n\nYour message is preserved below. You can also reach support at ${SUPPORT_EMAIL}.`
+        );
+      } else {
+        Alert.alert(
+          'Submission Incomplete',
+          `${errorMsg}\n\nYour message is preserved below. You can also reach our support team directly at ${SUPPORT_EMAIL}.`,
+          [
+            {
+              text: 'Email Support Directly',
+              onPress: () => Linking.openURL(`mailto:${SUPPORT_EMAIL}`)
+            },
+            { text: 'Keep Message', style: 'cancel' }
+          ]
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -240,7 +266,7 @@ export default function TicketSupportScreen({
   // ────────── 2. EDIT TICKET ──────────
   function handleOpenEdit(ticket) {
     if (ticket.status === 'Resolved') {
-      Alert.alert(
+      showTicketNotice(
         'Ticket Closed',
         'This ticket is already marked as Resolved and can no longer be edited.'
       );
@@ -256,12 +282,12 @@ export default function TicketSupportScreen({
 
   async function handleSaveEdit() {
     if (!editType) {
-      Alert.alert('Category Required', 'Please select a request category.');
+      showTicketNotice('Category Required', 'Please select a request category.');
       return;
     }
 
     if (!editMessage.trim()) {
-      Alert.alert('Message Required', 'Message cannot be empty.');
+      showTicketNotice('Message Required', 'Message cannot be empty.');
       return;
     }
 
@@ -295,7 +321,7 @@ export default function TicketSupportScreen({
       }
 
       setEditingTicket(null);
-      Alert.alert('Ticket Updated', 'Your changes have been saved successfully.');
+      showTicketNotice('Ticket Updated', 'Your changes have been saved successfully.');
     } catch (err) {
       // On failure: preserve user edits inside the edit form
       const errorMsg =
@@ -304,7 +330,7 @@ export default function TicketSupportScreen({
           : err.message || 'Unable to save ticket changes. Please retry.';
 
       setEditError(errorMsg);
-      Alert.alert('Update Failed', errorMsg);
+      showTicketNotice('Update Failed', errorMsg);
     } finally {
       setSavingEdit(false);
     }
@@ -338,7 +364,7 @@ export default function TicketSupportScreen({
           ? 'Ticket deletion API (/api/tickets/:id) is not yet supported by the backend server. The ticket remains in your list.'
           : err.message || 'Unable to delete ticket. Please retry.';
 
-      Alert.alert('Delete Failed', errorMsg);
+      showTicketNotice('Delete Failed', errorMsg);
     } finally {
       setDeletingTicketId(null);
     }
@@ -351,7 +377,7 @@ export default function TicketSupportScreen({
     >
       <ScrollView
         style={{ flex: 1 }}
-        contentContainerStyle={{ paddingBottom: 30 }}
+        contentContainerStyle={{ paddingHorizontal: 14, paddingTop: 12, paddingBottom: 30 }}
         keyboardShouldPersistTaps="handled"
       >
         {/* Screen Title & Header */}
@@ -605,7 +631,7 @@ export default function TicketSupportScreen({
                     padding: 12,
                     marginTop: 14,
                     borderWidth: 1,
-                    borderColor: '#fca5a5'
+                    borderColor: C.danger
                   }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -909,6 +935,9 @@ export default function TicketSupportScreen({
                     >
                       <Text style={txt(11, false, C.muted)}>
                         {formattedDate}
+                        {Array.isArray(item.replies) && item.replies.length > 0
+                          ? ` • ${item.replies.length} reply`
+                          : ''}
                       </Text>
                       <Text style={txt(11, false, C.muted)}>
                         ID: #{item.id ? String(item.id).slice(-6) : index + 1}
@@ -1122,6 +1151,38 @@ export default function TicketSupportScreen({
                     {viewingTicket.message}
                   </Text>
                 </View>
+
+                {Array.isArray(viewingTicket.replies) && viewingTicket.replies.length > 0 && (
+                  <View style={{ marginBottom: 16, gap: 8 }}>
+                    <Text style={[txt(11, true, C.blue), { letterSpacing: 0.4 }]}>
+                      SUPPORT TEAM REPLIES ({viewingTicket.replies.length})
+                    </Text>
+                    {viewingTicket.replies.map((rep, rIdx) => (
+                      <View
+                        key={rep.id || String(rIdx)}
+                        style={{
+                          backgroundColor: C.soft,
+                          borderRadius: 12,
+                          padding: 12,
+                          borderWidth: 1,
+                          borderColor: C.line
+                        }}
+                      >
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
+                          <Text style={txt(11, true, C.blue)}>
+                            {rep.adminName || 'Abhyas Support'}
+                          </Text>
+                          <Text style={txt(10, false, C.muted)}>
+                            {rep.createdAt ? new Date(rep.createdAt).toLocaleString() : ''}
+                          </Text>
+                        </View>
+                        <Text style={[txt(13, false, C.ink), { lineHeight: 19 }]}>
+                          {rep.message}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                )}
               </ScrollView>
 
               {/* Bottom Buttons */}
@@ -1150,6 +1211,7 @@ export default function TicketSupportScreen({
                 <TouchableOpacity
                   onPress={() => {
                     const t = viewingTicket;
+                    setViewingTicket(null);
                     handleConfirmDelete(t);
                   }}
                   style={{
@@ -1425,7 +1487,7 @@ export default function TicketSupportScreen({
                       padding: 10,
                       marginTop: 12,
                       borderWidth: 1,
-                      borderColor: '#fca5a5'
+                      borderColor: C.danger
                     }}
                   >
                     <Text style={[txt(11, false, C.danger), { lineHeight: 16 }]}>

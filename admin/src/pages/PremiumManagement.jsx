@@ -45,14 +45,9 @@ import {
   DEMO_NOTICE
 } from '@/lib/premiumMockData';
 import { cn } from '@/lib/utils';
+import { getAdminApiBase, parseApiResponse, formatSafeDateTime } from '@/lib/api';
 
-// Dynamic API URL matching other admin pages
-const API =
-  typeof window !== 'undefined' && window.location?.hostname
-    ? window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-      ? 'http://localhost:4000/api'
-      : `http://${window.location.hostname}:4000/api`
-    : import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
+const API = getAdminApiBase();
 
 // Helper for Indian Rupee currency format
 function formatINR(val) {
@@ -65,31 +60,19 @@ function formatDate(iso) {
   if (!iso) return 'N/A';
   try {
     const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return 'N/A';
     return d.toLocaleDateString('en-IN', {
       day: 'numeric',
       month: 'short',
       year: 'numeric'
     });
   } catch {
-    return iso;
+    return 'N/A';
   }
 }
 
 function formatDateTime(iso) {
-  if (!iso) return 'N/A';
-  try {
-    const d = new Date(iso);
-    return d.toLocaleDateString('en-IN', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true
-    });
-  } catch {
-    return iso;
-  }
+  return formatSafeDateTime(iso);
 }
 
 // Remaining days calculation
@@ -185,13 +168,13 @@ export default function PremiumManagement({ onSignOut }) {
   const [isLiveConnected, setIsLiveConnected] = useState(false);
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
-  // Entities State
+  // Entities State (start empty so live backend data never flashes demo counts on initial load)
   const [overviewData, setOverviewData] = useState(null);
-  const [plans, setPlans] = useState(initialPlans);
-  const [subscriptions, setSubscriptions] = useState(initialSubscriptions);
-  const [payments, setPayments] = useState(initialPayments);
-  const [auditLogs, setAuditLogs] = useState(initialAuditLogs);
-  const [availableStudents, setAvailableStudents] = useState(eligibleDemoStudents);
+  const [plans, setPlans] = useState([]);
+  const [subscriptions, setSubscriptions] = useState([]);
+  const [payments, setPayments] = useState([]);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [availableStudents, setAvailableStudents] = useState([]);
 
   // Subscriptions Table Filter & Pagination State
   const [subSearch, setSubSearch] = useState('');
@@ -263,7 +246,7 @@ export default function PremiumManagement({ onSignOut }) {
       body: body ? JSON.stringify(body) : undefined
     });
 
-    const data = await res.json().catch(() => ({}));
+    const data = await parseApiResponse(res);
     if (!res.ok) {
       throw new Error(data.error || `HTTP ${res.status} request failed`);
     }
@@ -289,97 +272,113 @@ export default function PremiumManagement({ onSignOut }) {
 
       let backendConnected = false;
 
+      // 4. Plans (parse first so subscription rows can resolve plan prices)
+      const planMap = {};
+      if (plansRes.status === 'fulfilled' && Array.isArray(plansRes.value?.plans)) {
+        const fetchedPlans = plansRes.value.plans;
+        const normalizedPlans = fetchedPlans.map((p) => {
+          const priceINR = p.amount !== undefined ? Math.round(Number(p.amount) / 100) : Number(p.price) || 0;
+          planMap[p.id] = { priceINR, durationDays: p.durationDays || 30 };
+          return {
+            ...p,
+            price: priceINR,
+            durationLabel: p.durationDays ? (p.durationDays >= 365 ? '1 Year' : p.durationDays >= 180 ? '6 Months' : `${p.durationDays} Days`) : '1 Month'
+          };
+        });
+        setPlans(normalizedPlans);
+        backendConnected = true;
+      }
+
       // 1. Overview
       if (overviewRes.status === 'fulfilled' && overviewRes.value?.overview) {
         setOverviewData(overviewRes.value.overview);
         backendConnected = true;
       }
 
-      // 2. Subscriptions
+      // 2. Subscriptions (always replace mock data when backend responds, even if 0 records)
       if (subsRes.status === 'fulfilled' && Array.isArray(subsRes.value?.subscriptions)) {
         const fetchedSubs = subsRes.value.subscriptions;
-        if (fetchedSubs.length > 0) {
-          const normalized = fetchedSubs.map((s) => ({
+        const normalizedSubs = fetchedSubs.map((s) => {
+          const fallbackPrice = planMap[s.planId]?.priceINR || 0;
+          const isComp = s.grantedBy === 'complimentary' || s.grantedBy === 'admin';
+          const rawAmt = Number(s.amount);
+          const resolvedAmount = rawAmt > 0
+            ? (rawAmt >= 100 ? Math.round(rawAmt / 100) : rawAmt)
+            : (isComp ? 0 : fallbackPrice);
+          return {
             ...s,
-            amount: s.amount ? (s.amount >= 10000 ? Math.round(s.amount / 100) : s.amount) : 0,
-            paymentMethod: s.grantedBy === 'admin' ? 'Complimentary Grant' : s.paymentId ? 'Online Payment' : 'Enrolled'
-          }));
-          setSubscriptions(normalized);
-          backendConnected = true;
-        }
+            amount: resolvedAmount,
+            paymentMethod: isComp ? 'Complimentary Grant' : s.paymentId ? 'Razorpay Online' : 'Enrolled'
+          };
+        });
+        setSubscriptions(normalizedSubs);
+        backendConnected = true;
       }
 
-      // 3. Payments
+      // 3. Payments (always replace mock data when backend responds)
       if (paymentsRes.status === 'fulfilled' && Array.isArray(paymentsRes.value?.payments)) {
         const fetchedPays = paymentsRes.value.payments;
-        if (fetchedPays.length > 0) {
-          const normalized = fetchedPays.map((p) => ({
-            ...p,
-            amount: p.amount ? (p.amount >= 10000 ? Math.round(p.amount / 100) : p.amount) : 0
-          }));
-          setPayments(normalized);
-          backendConnected = true;
-        }
-      }
-
-      // 4. Plans
-      if (plansRes.status === 'fulfilled' && Array.isArray(plansRes.value?.plans)) {
-        const fetchedPlans = plansRes.value.plans;
-        const normalized = fetchedPlans.map((p) => ({
+        const normalizedPays = fetchedPays.map((p) => ({
           ...p,
-          price: p.amount ? Math.round(p.amount / 100) : p.price || 0,
-          durationLabel: p.durationDays ? (p.durationDays >= 365 ? '1 Year' : p.durationDays >= 180 ? '6 Months' : `${p.durationDays} Days`) : '1 Month'
+          amount: p.amount ? Math.round(Number(p.amount) / 100) : 0
         }));
-        setPlans(normalized);
-        if (fetchedPlans.length > 0) backendConnected = true;
+        setPayments(normalizedPays);
+        backendConnected = true;
       }
 
-      // 5. Audit logs
+      // 5. Audit logs (always replace mock data when backend responds)
       if (auditRes.status === 'fulfilled' && Array.isArray(auditRes.value?.logs)) {
         const fetchedLogs = auditRes.value.logs;
-        if (fetchedLogs.length > 0) {
-          const normalized = fetchedLogs.map((l) => ({
+        const normalizedLogs = fetchedLogs.map((l) => {
+          const act = String(l.action || 'ACTION').toUpperCase();
+          return {
             id: l.id,
             timestamp: l.createdAt || l.timestamp,
-            adminEmail: l.adminEmail || 'admin@abhyas.edu',
-            action: (l.action || 'ACTION').toUpperCase(),
+            adminEmail: l.adminEmail || 'admin@abhyas.local',
+            action: act,
             target: l.userEmail ? `${l.userEmail}` : l.subscriptionId || 'System',
             details: l.reason || l.details || 'Administrative operation',
-            status: l.action === 'revoke' ? 'danger' : l.action === 'suspend' ? 'warning' : 'success'
-          }));
-          setAuditLogs(normalized);
-          backendConnected = true;
-        }
+            status: act.includes('REVOKE') ? 'danger' : act.includes('SUSPEND') ? 'warning' : 'success'
+          };
+        });
+        setAuditLogs(normalizedLogs);
+        backendConnected = true;
       }
 
       // 6. Registered Students
       if (usersRes.status === 'fulfilled' && Array.isArray(usersRes.value)) {
         const studentsOnly = usersRes.value.filter((u) => u.role === 'student' || !u.role);
-        if (studentsOnly.length > 0) {
-          setAvailableStudents(
-            studentsOnly.map((s) => ({
-              id: s.id,
-              name: s.name || 'Student Aspirant',
-              email: s.email,
-              exam: s.targetExam || 'MPSC / UPSC'
-            }))
-          );
-          if (!compStudentId && studentsOnly[0]?.id) {
-            setCompStudentId(studentsOnly[0].id);
-          }
+        setAvailableStudents(
+          studentsOnly.map((s) => ({
+            id: s.id,
+            name: s.name || 'Student Aspirant',
+            email: s.email,
+            exam: s.examTarget || s.targetExam || 'MPSC / UPSC'
+          }))
+        );
+        if (studentsOnly[0]?.id) {
+          setCompStudentId((prev) => prev || studentsOnly[0].id);
         }
+        backendConnected = true;
+      }
+
+      if (!backendConnected) {
+        const firstErr = [overviewRes, subsRes, paymentsRes, plansRes].find((r) => r.status === 'rejected');
+        setError(firstErr?.reason?.message || 'Unable to connect to backend Premium APIs.');
       }
 
       setIsLiveConnected(backendConnected);
+      return backendConnected;
     } catch (err) {
       console.warn('[PremiumManagement] API sync notice:', err.message);
       setError(err.message);
       setIsLiveConnected(false);
+      return false;
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [apiRequest, compStudentId]);
+  }, [apiRequest]);
 
   // Initial load, polling every 30s, and window focus synchronization
   useEffect(() => {
@@ -542,26 +541,11 @@ export default function PremiumManagement({ onSignOut }) {
       });
       toast.success(`Subscription extended by ${daysToAdd} days for ${selectedSubscription.userName}`);
       await loadData(true);
-    } catch (err) {
-      console.warn('API extend failed, applying local fallback:', err.message);
-      // Local state fallback
-      const currentExpiry = new Date(selectedSubscription.expiryDate);
-      const baseDate = currentExpiry.getTime() > Date.now() ? currentExpiry : new Date();
-      baseDate.setDate(baseDate.getDate() + daysToAdd);
-      const newExpiryIso = baseDate.toISOString();
-
-      setSubscriptions((prev) =>
-        prev.map((sub) =>
-          sub.id === selectedSubscription.id
-            ? { ...sub, expiryDate: newExpiryIso, status: 'active' }
-            : sub
-        )
-      );
-      toast.success(`Subscription extended by ${daysToAdd} days for ${selectedSubscription.userName}`);
-    } finally {
       setExtendModalOpen(false);
       setSelectedSubscription(null);
       setActionReason('');
+    } catch (err) {
+      toast.error(err?.message || 'Failed to extend subscription');
     }
   };
 
@@ -578,22 +562,13 @@ export default function PremiumManagement({ onSignOut }) {
         action,
         reason: actionReason || (isCurrentlySuspended ? 'Account reactivated' : 'Policy investigation')
       });
-      toast.info(`Subscription ${action === 'reactivate' ? 'reactivated' : 'suspended'} for ${selectedSubscription.userName}`);
+      toast.success(`Subscription ${action === 'reactivate' ? 'reactivated' : 'suspended'} for ${selectedSubscription.userName}`);
       await loadData(true);
-    } catch (err) {
-      console.warn('API suspend/reactivate failed, applying local fallback:', err.message);
-      setSubscriptions((prev) =>
-        prev.map((sub) =>
-          sub.id === selectedSubscription.id
-            ? { ...sub, status: isCurrentlySuspended ? 'active' : 'suspended' }
-            : sub
-        )
-      );
-      toast.info(`Subscription ${action === 'reactivate' ? 'reactivated' : 'suspended'} for ${selectedSubscription.userName}`);
-    } finally {
       setSuspendModalOpen(false);
       setSelectedSubscription(null);
       setActionReason('');
+    } catch (err) {
+      toast.error(err?.message || `Failed to ${action} subscription`);
     }
   };
 
@@ -607,20 +582,13 @@ export default function PremiumManagement({ onSignOut }) {
         action: 'revoke',
         reason: actionReason || 'Violation / Chargeback dispute'
       });
-      toast.error(`Subscription permanently revoked for ${selectedSubscription.userName}`);
+      toast.success(`Subscription revoked for ${selectedSubscription.userName}`);
       await loadData(true);
-    } catch (err) {
-      console.warn('API revoke failed, applying local fallback:', err.message);
-      setSubscriptions((prev) =>
-        prev.map((sub) =>
-          sub.id === selectedSubscription.id ? { ...sub, status: 'revoked' } : sub
-        )
-      );
-      toast.error(`Subscription permanently revoked for ${selectedSubscription.userName}`);
-    } finally {
       setRevokeModalOpen(false);
       setSelectedSubscription(null);
       setActionReason('');
+    } catch (err) {
+      toast.error(err?.message || 'Failed to revoke subscription');
     }
   };
 
@@ -633,28 +601,15 @@ export default function PremiumManagement({ onSignOut }) {
       await apiRequest(`/admin/premium/payments/${selectedRefundPayment.id}/refund`, 'POST', {
         reason: refundReason || 'Admin processed refund'
       });
-      toast.success(`Payment ${selectedRefundPayment.orderId} refunded successfully and subscription revoked.`);
+      toast.success(`Payment ${selectedRefundPayment.orderId} refunded successfully.`);
       await loadData(true);
-    } catch (err) {
-      console.warn('API refund notice:', err.message);
-      setPayments((prev) =>
-        prev.map((p) =>
-          p.id === selectedRefundPayment.id
-            ? { ...p, status: 'refunded', refundAmount: p.amount, refundReason }
-            : p
-        )
-      );
-      setSubscriptions((prev) =>
-        prev.map((s) =>
-          s.userId === selectedRefundPayment.userId ? { ...s, status: 'revoked' } : s
-        )
-      );
-      toast.success(`Payment ${selectedRefundPayment.orderId} marked refunded.`);
-    } finally {
-      setRefundProcessing(false);
       setRefundModalOpen(false);
       setSelectedRefundPayment(null);
       setRefundReason('Student requested cancellation & refund');
+    } catch (err) {
+      toast.error(err?.message || 'Refund failed on payment gateway');
+    } finally {
+      setRefundProcessing(false);
     }
   };
 
@@ -674,43 +629,16 @@ export default function PremiumManagement({ onSignOut }) {
     try {
       await apiRequest('/admin/premium/complimentary', 'POST', {
         userId: student.id,
-        planId: plan ? plan.id : 'plan_complimentary',
+        planId: plan ? plan.id : undefined,
         durationDays,
         reason: compReason || 'Scholarship'
       });
       toast.success(`Complimentary access granted to ${student.name} for ${durationDays} days!`);
       await loadData(true);
-    } catch (err) {
-      console.warn('API complimentary failed, applying local fallback:', err.message);
-      const startDate = new Date();
-      const expiryDate = new Date();
-      expiryDate.setDate(startDate.getDate() + durationDays);
-
-      const newSub = {
-        id: `sub_comp_${Date.now()}`,
-        userId: student.id,
-        userName: student.name,
-        userEmail: student.email,
-        targetExam: student.exam || 'MPSC / UPSC',
-        planId: plan ? plan.id : 'plan_complimentary',
-        planName: plan ? plan.name : 'Complimentary Special Access',
-        category: plan ? plan.category : 'PREMIUM',
-        amount: 0,
-        status: 'active',
-        startDate: startDate.toISOString(),
-        expiryDate: expiryDate.toISOString(),
-        grantedBy: 'admin',
-        orderId: `comp_adm_${Date.now().toString().slice(-6)}`,
-        paymentId: 'complimentary_grant',
-        paymentMethod: 'Complimentary Grant',
-        autoRenew: false
-      };
-
-      setSubscriptions((prev) => [newSub, ...prev]);
-      toast.success(`Complimentary access granted to ${student.name} for ${durationDays} days!`);
-    } finally {
       setComplimentaryModalOpen(false);
       setCompReason('MPSC Academic Merit Scholarship');
+    } catch (err) {
+      toast.error(err?.message || 'Failed to grant complimentary access');
     }
   };
 
@@ -727,11 +655,7 @@ export default function PremiumManagement({ onSignOut }) {
       toast.info(`Plan "${plan.name}" is now ${nextActive ? 'Active' : 'Inactive'}`);
       await loadData(true);
     } catch (err) {
-      console.warn('API plan toggle failed, applying local fallback:', err.message);
-      setPlans((prev) =>
-        prev.map((p) => (p.id === planId ? { ...p, isActive: nextActive } : p))
-      );
-      toast.info(`Plan "${plan.name}" is now ${nextActive ? 'Active' : 'Inactive'}`);
+      toast.error(err?.message || 'Failed to update plan visibility');
     }
   };
 
@@ -770,49 +694,10 @@ export default function PremiumManagement({ onSignOut }) {
         toast.success(`New plan "${planForm.name}" created!`);
       }
       await loadData(true);
-    } catch (err) {
-      console.warn('API save plan failed, applying local fallback:', err.message);
-      if (editingPlan) {
-        setPlans((prev) =>
-          prev.map((p) =>
-            p.id === editingPlan.id
-              ? {
-                  ...p,
-                  name: planForm.name,
-                  category: planForm.category,
-                  price: Number(planForm.price),
-                  durationDays: Number(planForm.durationDays),
-                  durationLabel: planForm.durationLabel,
-                  tag: planForm.tag,
-                  description: planForm.description,
-                  features: featureList,
-                  isActive: planForm.isActive
-                }
-              : p
-          )
-        );
-        toast.success(`Plan "${planForm.name}" updated successfully`);
-      } else {
-        const newPlan = {
-          id: `plan_${Date.now()}`,
-          name: planForm.name,
-          category: planForm.category,
-          price: Number(planForm.price),
-          currency: 'INR',
-          durationDays: Number(planForm.durationDays),
-          durationLabel: planForm.durationLabel,
-          tag: planForm.tag,
-          isActive: planForm.isActive,
-          subscribersCount: 0,
-          description: planForm.description,
-          features: featureList
-        };
-        setPlans((prev) => [...prev, newPlan]);
-        toast.success(`New plan "${planForm.name}" created!`);
-      }
-    } finally {
       setPlanModalOpen(false);
       setEditingPlan(null);
+    } catch (err) {
+      toast.error(err?.message || 'Failed to save pricing plan');
     }
   };
 
@@ -858,22 +743,19 @@ export default function PremiumManagement({ onSignOut }) {
         {/* ================= TOP HEADER & ACTIONS ================= */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground mb-1">
-              <span>Management</span>
-              <span>/</span>
-              <span className="text-foreground font-semibold flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-foreground text-xs font-semibold flex items-center gap-1.5">
                 <Crown className="h-3.5 w-3.5 text-amber-500 fill-amber-500" />
-                Premium Subscriptions
+                Subscription &amp; Billing Controls
               </span>
-            </div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-2xl font-extrabold tracking-tight text-foreground flex items-center gap-2">
-                Premium Subscription Management
-              </h1>
               {isLiveConnected ? (
                 <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/10 px-2.5 py-0.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
                   Live Server Connected
+                </span>
+              ) : loading ? (
+                <span className="rounded-md bg-blue-500/10 px-2.5 py-0.5 text-xs font-semibold text-blue-600 dark:text-blue-400 border border-blue-500/20">
+                  Connecting to Backend...
                 </span>
               ) : (
                 <span className="rounded-md bg-amber-500/10 px-2.5 py-0.5 text-xs font-semibold text-amber-600 dark:text-amber-400 border border-amber-500/20">
@@ -881,7 +763,7 @@ export default function PremiumManagement({ onSignOut }) {
                 </span>
               )}
             </div>
-            <p className="text-xs sm:text-sm text-muted-foreground mt-0.5 max-w-2xl">
+            <p className="text-xs sm:text-sm text-muted-foreground mt-1 max-w-2xl">
               Monitor subscribers, verified revenue, control tiered pricing plans, grant complimentary access, and audit administrative actions.
             </p>
           </div>
@@ -908,9 +790,10 @@ export default function PremiumManagement({ onSignOut }) {
 
             <button
               type="button"
-              onClick={() => {
-                loadData(true);
-                toast.success('Subscription and payment records refreshed');
+              onClick={async () => {
+                const ok = await loadData(true);
+                if (ok) toast.success('Subscription and payment records refreshed');
+                else toast.error('Could not refresh records from server');
               }}
               disabled={refreshing}
               className="h-9 w-9 rounded-xl border bg-card hover:bg-muted text-muted-foreground hover:text-foreground grid place-items-center transition-colors shadow-xs"
@@ -922,7 +805,7 @@ export default function PremiumManagement({ onSignOut }) {
         </div>
 
         {/* ================= DEMO / LIVE NOTICE BANNER ================= */}
-        {!bannerDismissed && (
+        {!bannerDismissed && (!loading || isLiveConnected) && (
           <div className="rounded-2xl border border-blue-500/20 bg-blue-500/5 p-4 text-blue-900 dark:text-blue-100 flex items-start justify-between gap-4">
             <div className="flex items-start gap-3">
               <div className="mt-0.5 rounded-lg bg-blue-500/10 p-2 text-blue-600 dark:text-blue-400">
@@ -992,7 +875,10 @@ export default function PremiumManagement({ onSignOut }) {
             <div className="mt-3 flex items-baseline justify-between">
               <p className="text-3xl font-extrabold text-foreground">{metrics.activeSubs}</p>
               <span className="text-xs font-semibold text-muted-foreground">
-                {Math.round((metrics.activeSubs / (metrics.totalSubscribers || 1)) * 100)}% Rate
+                {(() => {
+                  const totalRecs = subscriptions.length || (metrics.activeSubs + metrics.expiredSubs + metrics.suspendedSubs + metrics.revokedSubs) || 1;
+                  return `${Math.min(100, Math.round((metrics.activeSubs / totalRecs) * 100))}% of records`;
+                })()}
               </span>
             </div>
             <div className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -1148,42 +1034,55 @@ export default function PremiumManagement({ onSignOut }) {
                   </div>
 
                   <div className="space-y-4">
-                    {plans.map((p) => {
-                      const count = subscriptions.filter((s) => s.planId === p.id).length;
-                      const percentage = metrics.totalSubscribers
-                        ? Math.round((count / metrics.totalSubscribers) * 100)
-                        : 0;
+                    {(() => {
+                      const totalSubRecords = subscriptions.length;
+                      return plans.map((p) => {
+                        const count = subscriptions.filter((s) => s.planId === p.id).length;
+                        const percentage = totalSubRecords
+                          ? Math.min(100, Math.round((count / totalSubRecords) * 100))
+                          : 0;
 
-                      return (
-                        <div key={p.id} className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="font-semibold text-foreground flex items-center gap-1.5">
-                              {p.name}
-                              {p.tag && (
-                                <span className="text-[10px] bg-primary/10 text-primary px-1.5 py-0.2 rounded font-bold">
-                                  {p.tag}
-                                </span>
-                              )}
-                            </span>
-                            <span className="font-bold text-muted-foreground">
-                              {count} students ({percentage}%)
-                            </span>
+                        return (
+                          <div key={p.id} className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-semibold text-foreground flex items-center gap-1.5">
+                                {p.name}
+                                {p.tag && (
+                                  <span className="text-[10px] bg-primary/10 text-primary px-1.5 py-0.2 rounded font-bold">
+                                    {p.tag}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="font-bold text-muted-foreground">
+                                {count} records ({percentage}%)
+                              </span>
+                            </div>
+                            <div className="h-2 w-full bg-muted rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-primary rounded-full transition-all duration-500"
+                                style={{ width: `${percentage}%` }}
+                              />
+                            </div>
                           </div>
-                          <div className="h-2 w-full bg-muted rounded-full overflow-hidden">
-                            <div
-                              className="h-full bg-primary rounded-full transition-all duration-500"
-                              style={{ width: `${percentage}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      });
+                    })()}
                   </div>
                 </div>
 
                 <div className="mt-6 pt-4 border-t flex items-center justify-between text-xs text-muted-foreground">
                   <span>Best Performer:</span>
-                  <span className="font-bold text-foreground">Premium Officer Annual All-Access</span>
+                  <span className="font-bold text-foreground">
+                    {(() => {
+                      if (!plans.length) return 'No plans yet';
+                      const sorted = [...plans].sort(
+                        (a, b) =>
+                          subscriptions.filter((s) => s.planId === b.id).length -
+                          subscriptions.filter((s) => s.planId === a.id).length
+                      );
+                      return sorted[0]?.name || 'N/A';
+                    })()}
+                  </span>
                 </div>
               </div>
 
@@ -1309,7 +1208,28 @@ export default function PremiumManagement({ onSignOut }) {
                   <span className="text-xs text-muted-foreground">Financial Export:</span>
                   <button
                     type="button"
-                    onClick={() => toast.success('Financial report export downloaded (CSV)')}
+                    onClick={() => {
+                      const headers = ['Order ID', 'Payment ID', 'Student', 'Email', 'Plan', 'Amount INR', 'Status', 'Created At'];
+                      const rows = payments.map((p) => [
+                        p.orderId || '',
+                        p.paymentId || '',
+                        p.userName || '',
+                        p.userEmail || '',
+                        p.planName || '',
+                        p.amount ?? 0,
+                        p.status || '',
+                        p.createdAt || ''
+                      ].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','));
+                      const csv = [headers.join(','), ...rows].join('\n');
+                      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `abhyas-premium-payments-${new Date().toISOString().slice(0, 10)}.csv`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      toast.success('Financial CSV report downloaded');
+                    }}
                     className="text-xs font-semibold text-primary hover:underline inline-flex items-center gap-1"
                   >
                     <Download className="h-3.5 w-3.5" /> Export Summary
@@ -1942,8 +1862,10 @@ export default function PremiumManagement({ onSignOut }) {
                   <option value="SUSPEND">Suspend Subscription</option>
                   <option value="REACTIVATE">Reactivate Subscription</option>
                   <option value="REVOKE">Revoke Subscription</option>
+                  <option value="REFUND">Refund Payment</option>
                   <option value="PLAN_UPDATE">Plan Modified</option>
                   <option value="PLAN_CREATE">Plan Created</option>
+                  <option value="PLAN_DELETE">Plan Deleted</option>
                 </select>
               </div>
 
@@ -1992,8 +1914,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: GRANT COMPLIMENTARY ACCESS ================= */}
         {complimentaryModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2.5">
                   <div className="h-9 w-9 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400 grid place-items-center">
@@ -2143,8 +2065,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: EXTEND SUBSCRIPTION ================= */}
         {extendModalOpen && selectedSubscription && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-md shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div>
                   <h3 className="text-base font-bold text-foreground">Extend Subscription</h3>
@@ -2239,8 +2161,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: SUSPEND / REACTIVATE ================= */}
         {suspendModalOpen && selectedSubscription && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-md shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2">
                   <ShieldAlert className="h-5 w-5 text-amber-500" />
@@ -2305,8 +2227,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: REVOKE SUBSCRIPTION ================= */}
         {revokeModalOpen && selectedSubscription && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-md shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2">
                   <XCircle className="h-5 w-5 text-rose-500" />
@@ -2365,8 +2287,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: CREATE / EDIT PLAN ================= */}
         {planModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150 max-h-[90vh] overflow-y-auto">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2">
                   <Tag className="h-5 w-5 text-primary" />
@@ -2517,8 +2439,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: TRANSACTION RECEIPT / DETAILS ================= */}
         {transactionDetailModalOpen && selectedTransaction && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2">
                   <FileText className="h-5 w-5 text-indigo-500" />
@@ -2593,11 +2515,29 @@ export default function PremiumManagement({ onSignOut }) {
                   <button
                     type="button"
                     onClick={() => {
-                      toast.success(`Receipt for ${selectedTransaction.orderId} printed/downloaded`);
+                      const lines = [
+                        'ABHYAS TRACKER - PAYMENT RECEIPT',
+                        `Order ID: ${selectedTransaction.orderId || 'N/A'}`,
+                        `Payment ID: ${selectedTransaction.paymentId || 'N/A'}`,
+                        `Student: ${selectedTransaction.userName || 'N/A'} (${selectedTransaction.userEmail || 'N/A'})`,
+                        `Plan: ${selectedTransaction.planName || 'N/A'}`,
+                        `Amount: ${formatINR(selectedTransaction.amount)}`,
+                        `Status: ${selectedTransaction.status || 'N/A'}`,
+                        `Method: ${selectedTransaction.paymentMethod || 'N/A'}`,
+                        `Date: ${formatDateTime(selectedTransaction.createdAt)}`
+                      ].join('\n');
+                      const blob = new Blob([lines], { type: 'text/plain;charset=utf-8;' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `receipt-${selectedTransaction.orderId || 'payment'}.txt`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      toast.success(`Receipt downloaded for ${selectedTransaction.orderId}`);
                     }}
                     className="px-3 py-1.5 rounded-xl border bg-card hover:bg-muted text-xs font-semibold text-foreground inline-flex items-center gap-1.5 shadow-xs"
                   >
-                    <Download className="h-3.5 w-3.5" /> Download Tax Invoice
+                    <Download className="h-3.5 w-3.5" /> Download Receipt
                   </button>
 
                   <button
@@ -2615,8 +2555,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: SUBSCRIPTION TIMELINE & AUDIT DETAILS ================= */}
         {subscriptionDetailModalOpen && selectedSubscription && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2">
                   <Crown className="h-5 w-5 text-amber-500" />
@@ -2706,8 +2646,8 @@ export default function PremiumManagement({ onSignOut }) {
 
         {/* ================= MODAL: PROCESS REFUND ================= */}
         {refundModalOpen && selectedRefundPayment && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/40 backdrop-blur-xs animate-in fade-in duration-150">
-            <div className="bg-card border rounded-2xl p-6 w-full max-w-md shadow-2xl animate-in zoom-in-95 duration-150">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-150">
+            <div className="bg-card border rounded-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl animate-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between pb-4 border-b">
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-xl bg-rose-500/10 text-rose-600">

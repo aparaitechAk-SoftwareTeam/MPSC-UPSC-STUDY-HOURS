@@ -146,7 +146,7 @@ export default function Dashboard({
         const subjName = matchedSubject ? matchedSubject.name : "Study Session";
         const dateStr = s.startedAt ? new Date(s.startedAt).toLocaleDateString() : "Recent";
         const durationStr = s.minutes ? `${s.minutes}m` : "1m";
-        const statusStr = s.focusScore ? `${s.focusScore}% focus` : "Completed";
+        const statusStr = s.focusScore !== undefined && s.focusScore !== null ? `${s.focusScore}% focus` : "Completed";
         return {
           id: s.id,
           title: `${subjName} · ${s.mode || "Pomodoro"}`,
@@ -157,8 +157,8 @@ export default function Dashboard({
         };
       });
     }
-    return defaultSessions;
-  }, [externalSessions, activeSubjects, defaultSessions]);
+    return isDemo ? defaultSessions : [];
+  }, [externalSessions, activeSubjects, defaultSessions, isDemo]);
 
   // Accurate Backend Metrics:
   // 1. Total Students: count of student role accounts
@@ -176,40 +176,54 @@ export default function Dashboard({
 
   // 4. Support Tickets count & awaiting response
   const [ticketsList, setTicketsList] = useState(null);
+  const [ticketsLoading, setTicketsLoading] = useState(true);
+  const [ticketsError, setTicketsError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
     const token = localStorage.getItem("abhyas_admin_token");
-    if (!token) return;
-    const API = (typeof window !== "undefined" && window.location?.hostname)
-      ? (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
-          ? "http://localhost:4000/api"
-          : `http://${window.location.hostname}:4000/api`)
-      : (import.meta.env.VITE_API_URL || "http://localhost:4000/api");
-    fetch(`${API}/admin/tickets`, {
+    if (!token) {
+      setTicketsLoading(false);
+      return;
+    }
+    const base = import.meta.env.VITE_API_URL
+      ? String(import.meta.env.VITE_API_URL).trim().replace(/\/+$/, "")
+      : (typeof window !== "undefined" && window.location?.hostname
+          ? `http://${window.location.hostname}:4000/api`
+          : "http://localhost:4000/api");
+    setTicketsLoading(true);
+    fetch(`${base}/admin/tickets`, {
       headers: { Authorization: `Bearer ${token}` },
     })
-      .then((r) => r.json())
+      .then(async (r) => {
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+        return j;
+      })
       .then((data) => {
-        if (!cancelled && Array.isArray(data)) {
-          setTicketsList(data);
+        if (!cancelled) {
+          setTicketsList(Array.isArray(data) ? data : []);
+          setTicketsError("");
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setTicketsList([]);
+          setTicketsError(err?.message || "Failed to load tickets");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setTicketsLoading(false);
+      });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  const ticketsCount =
-    ticketsList && ticketsList.length > 0
-      ? ticketsList.length
-      : 12;
-
-  const awaitingCount =
-    ticketsList && ticketsList.length > 0
-      ? ticketsList.filter((t) => t.status !== "Resolved").length
-      : 3;
+  const ticketsCount = Array.isArray(ticketsList) ? ticketsList.length : 0;
+  const awaitingCount = Array.isArray(ticketsList)
+    ? ticketsList.filter((t) => t.status !== "Resolved").length
+    : 0;
 
   return (
     <AppShell title="Dashboard" onSignOut={onSignOut}>
@@ -249,13 +263,13 @@ export default function Dashboard({
           <KpiCard
             icon={Ticket}
             label="Support Tickets"
-            value={String(ticketsCount)}
-            subtext={`${awaitingCount} awaiting response`}
+            value={ticketsLoading ? "..." : String(ticketsCount)}
+            subtext={ticketsError ? "Could not load" : `${awaitingCount} awaiting response`}
             to="/tickets"
             ariaLabel="View support tickets"
             tone="bg-danger-soft text-destructive"
-            loading={loading}
-            error={error}
+            loading={ticketsLoading}
+            error={ticketsError}
           />
         </div>
 
@@ -273,7 +287,9 @@ export default function Dashboard({
                       <YAxis tickLine={false} axisLine={false} tick={{ fill: "var(--muted-foreground)", fontSize: 12 }} unit="h" />
                       <Tooltip
                         cursor={{ fill: "var(--accent)" }}
-                        contentStyle={{ background: "var(--popover)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12 }}
+                        contentStyle={{ background: "var(--popover)", color: "var(--popover-foreground)", border: "1px solid var(--border)", borderRadius: 8, fontSize: 12 }}
+                        labelStyle={{ color: "var(--popover-foreground)", fontWeight: 600 }}
+                        itemStyle={{ color: "var(--popover-foreground)" }}
                         labelFormatter={(_, p) => (p?.[0]?.payload ? `${p[0].payload.day}, ${p[0].payload.date}` : "")}
                         formatter={(v) => [`${v} hours`, "Studied"]}
                       />
@@ -394,9 +410,15 @@ export default function Dashboard({
             <div className="flex flex-col gap-3 text-sm">
               <div className="flex items-center justify-between rounded-lg border bg-muted/40 p-3">
                 <span className="font-medium">Backend API</span>
-                <span className="inline-flex items-center gap-1.5 font-semibold text-success">
-                  <span className="h-2 w-2 rounded-full bg-success" /> Connected
-                </span>
+                {error ? (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-destructive">
+                    <span className="h-2 w-2 rounded-full bg-destructive" /> Disconnected
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-success">
+                    <span className="h-2 w-2 rounded-full bg-success" /> Connected
+                  </span>
+                )}
               </div>
               <div className="flex items-center justify-between rounded-lg border bg-muted/40 p-3">
                 <span className="font-medium">Total Registered Students</span>

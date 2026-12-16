@@ -13,7 +13,7 @@ import {
 import { AppShell } from '@/components/app-shell';
 import { cn } from '@/lib/utils';
 
-export default function StudentsPage({ data = {}, loading = false, load = () => {}, onSignOut }) {
+export default function StudentsPage({ data = {}, loading = false, error = '', load = () => {}, onSignOut }) {
   const navigate = useNavigate();
   const [studentSearch, setStudentSearch] = useState('');
   const [studentFilter, setStudentFilter] = useState('student'); // 'student' | 'all'
@@ -35,14 +35,9 @@ export default function StudentsPage({ data = {}, loading = false, load = () => 
         {/* Top Header & Breadcrumb */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground mb-1">
-              <span>Management</span>
-              <span>/</span>
-              <span className="text-foreground font-semibold">Students</span>
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
+            <h2 className="text-xl font-bold tracking-tight text-foreground flex items-center gap-2">
               Registered Students Directory
-            </h1>
+            </h2>
             <p className="text-xs sm:text-sm text-muted-foreground mt-0.5">
               Inspect student profiles, monitor exam preparation, and analyze individual study logs.
             </p>
@@ -179,7 +174,19 @@ export default function StudentsPage({ data = {}, loading = false, load = () => 
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {filteredUsers.length === 0 ? (
+                {loading && filteredUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
+                      Loading student directory…
+                    </td>
+                  </tr>
+                ) : error && filteredUsers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-sm text-destructive">
+                      {error}
+                    </td>
+                  </tr>
+                ) : filteredUsers.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-8 text-center text-sm text-muted-foreground">
                       No accounts found matching your search.

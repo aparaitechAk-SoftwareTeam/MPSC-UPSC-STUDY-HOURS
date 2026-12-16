@@ -56,6 +56,14 @@ export default function SettingsScreen({
     color
   });
 
+  const showSettingsAlert = (title, message) => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+      window.alert(`${title}\n\n${message}`);
+    } else {
+      Alert.alert(title, message);
+    }
+  };
+
   // Action: Share App
   const handleShare = async () => {
     try {
@@ -65,7 +73,7 @@ export default function SettingsScreen({
         title: 'Abhyas Tracker — Study Tracker for MPSC & UPSC'
       });
     } catch (error) {
-      Alert.alert(
+      showSettingsAlert(
         'Sharing Unavailable',
         error?.message || 'Could not launch native share dialog.'
       );
@@ -85,13 +93,13 @@ export default function SettingsScreen({
       if (canOpen) {
         await Linking.openURL(mailtoUrl);
       } else {
-        Alert.alert(
+        showSettingsAlert(
           'Email Client Not Found',
           `Could not open default email client.\n\nPlease email support directly at:\n${SUPPORT_EMAIL}`
         );
       }
     } catch {
-      Alert.alert(
+      showSettingsAlert(
         'Email Support',
         `Please contact our support team at:\n${SUPPORT_EMAIL}`
       );
@@ -110,7 +118,7 @@ export default function SettingsScreen({
       } catch {}
     }
 
-    Alert.alert(
+    showSettingsAlert(
       'Rate Abhyas Tracker',
       'Abhyas Tracker is currently in development and has not yet been published to Google Play or Apple App Store.\n\nOnce published, this option will direct you to the official store rating page.'
     );
@@ -135,20 +143,19 @@ export default function SettingsScreen({
     setDeleting(true);
     try {
       if (typeof req === 'function') {
-        // Attempt backend account deletion if an endpoint exists
         await req('/users/me', 'DELETE');
         setDeleteModalVisible(false);
-        Alert.alert('Account Deleted', 'Your account has been deleted.');
+        showSettingsAlert('Account Deleted', 'Your account and associated study data have been deleted.');
         if (onSignOut) onSignOut();
       } else {
-        throw new Error('Endpoint not implemented');
+        throw new Error('Account deletion handler is unavailable');
       }
-    } catch {
+    } catch (err) {
       setDeleting(false);
       setDeleteModalVisible(false);
-      Alert.alert(
-        'Account Deletion Unavailable',
-        `The backend server does not currently provide an active account-deletion endpoint.\n\nYour account and study data have NOT been modified. To permanently delete your account from the database, please contact your administrator or support at:\n${SUPPORT_EMAIL}`
+      showSettingsAlert(
+        'Account Deletion Failed',
+        `${err?.message || 'Unable to reach the server to delete your account.'}\n\nYour account has NOT been modified. For manual assistance, contact support at:\n${SUPPORT_EMAIL}`
       );
     }
   };

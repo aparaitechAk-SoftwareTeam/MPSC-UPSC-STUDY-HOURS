@@ -3,14 +3,15 @@ import { Mail, Phone, ShieldCheck, Pencil, LogOut, Sun, Moon } from "lucide-reac
 import { toast } from "sonner";
 import { AppShell, Panel, SignOutDialog } from "@/components/app-shell";
 import { initials, setProfile, useProfile, validateProfile } from "@/lib/profile-store";
+import { getAdminApiBase, parseApiResponse } from "@/lib/api";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-// Edits on this page are stored in this browser's localStorage only.
-// The backend has no profile-update endpoint, so nothing here is sent to the server.
+const API = getAdminApiBase();
+
 function LocalBadge({ children = "Saved on this device" }) {
     return <span className="rounded-md bg-info-soft px-2 py-0.5 text-[11px] font-semibold text-primary">{children}</span>;
 }
@@ -18,6 +19,7 @@ function LocalBadge({ children = "Saved on this device" }) {
 function ProfilePage({ onSignOut } = {}) {
     const profile = useProfile();
     const [editing, setEditing] = useState(false);
+    const [saving, setSaving] = useState(false);
     const [draft, setDraft] = useState({ fullName: "", email: "", phone: "" });
     const [errors, setErrors] = useState({});
     const [signOut, setSignOut] = useState(false);
@@ -32,16 +34,49 @@ function ProfilePage({ onSignOut } = {}) {
         setErrors({});
         toast("Changes discarded");
     };
-    const save = () => {
+    const save = async () => {
         const e = validateProfile(draft);
         setErrors(e);
         if (Object.keys(e).length) {
             toast.error("Please fix the highlighted fields");
             return;
         }
-        setProfile({ fullName: draft.fullName.trim(), email: draft.email.trim(), phone: draft.phone.trim() });
-        setEditing(false);
-        toast.success("Profile saved on this device");
+        const token = localStorage.getItem("abhyas_admin_token");
+        if (!token) {
+            toast.error("Authentication required to save profile.");
+            return;
+        }
+        setSaving(true);
+        try {
+            const res = await fetch(`${API}/me`, {
+                method: "PATCH",
+                headers: {
+                    "Content-Type": "application/json",
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                    name: draft.fullName.trim(),
+                    email: draft.email.trim(),
+                    phone: draft.phone.trim(),
+                }),
+            });
+            const data = await parseApiResponse(res);
+            if (!res.ok) {
+                throw new Error(data.error || "Failed to update profile");
+            }
+            const u = data.user || {};
+            setProfile({
+                fullName: u.name || draft.fullName.trim(),
+                email: u.email || draft.email.trim(),
+                phone: u.phone || draft.phone.trim(),
+            });
+            setEditing(false);
+            toast.success("Profile updated on server");
+        } catch (err) {
+            toast.error(err?.message || "Unable to save profile");
+        } finally {
+            setSaving(false);
+        }
     };
     const field = (key, label, type = "text", placeholder) => (<div className="flex flex-col gap-1.5">
       <Label htmlFor={key}>{label}</Label>
@@ -78,7 +113,7 @@ function ProfilePage({ onSignOut } = {}) {
         </div>
 
         <div className="flex flex-col gap-6 xl:col-span-2">
-          <Panel title="Personal Information" action={editing ? <span className="text-xs font-semibold text-primary">Editing</span> : <LocalBadge />}>
+          <Panel title="Personal Information" action={editing ? <span className="text-xs font-semibold text-primary">Editing</span> : null}>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {field("fullName", "Full name")}
               {field("email", "Email", "email")}
@@ -90,12 +125,11 @@ function ProfilePage({ onSignOut } = {}) {
               </div>
             </div>
             <p className="mt-4 text-xs text-muted-foreground">
-              Name, email and phone edits are stored in this browser only. They do not change your login email or
-              your account on the server.
+              Changes to your name, email, and phone are synchronized directly with your administrator account.
             </p>
             <div className="mt-4 flex justify-end gap-2 border-t pt-4">
-              <Button variant="outline" onClick={cancel} disabled={!editing}>Cancel</Button>
-              <Button onClick={save} disabled={!editing}>Save Changes</Button>
+              <Button variant="outline" onClick={cancel} disabled={!editing || saving}>Cancel</Button>
+              <Button onClick={save} disabled={!editing || saving}>{saving ? "Saving..." : "Save Changes"}</Button>
             </div>
           </Panel>
 

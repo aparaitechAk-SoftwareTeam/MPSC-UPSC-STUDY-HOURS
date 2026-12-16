@@ -13,8 +13,9 @@ import {
 import { toast } from "sonner";
 import { Toaster } from "sonner";
 import { cn } from "@/lib/utils";
+import { getAdminApiBase, parseApiResponse } from "@/lib/api";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:4000/api";
+const API = getAdminApiBase();
 
 export default function SignIn({ onLoginSuccess }) {
   const [email, setEmail] = useState("");
@@ -56,7 +57,7 @@ export default function SignIn({ onLoginSuccess }) {
         body: JSON.stringify({ email: email.trim(), password }),
       });
 
-      const data = await res.json().catch(() => ({}));
+      const data = await parseApiResponse(res);
 
       if (!res.ok) {
         throw new Error(data.error || "Invalid administrator credentials");
@@ -74,10 +75,13 @@ export default function SignIn({ onLoginSuccess }) {
       setPassword("");
       onLoginSuccess(data.token, data.user);
     } catch (err) {
-      const message =
-        err.name === "TypeError" && err.message.includes("fetch")
-          ? "Unable to reach server. Please ensure the backend is running."
-          : err.message || "Failed to sign in. Please verify your credentials.";
+      const msgLower = String(err?.message || "").toLowerCase();
+      const isNetworkErr =
+        err?.name === "TypeError" &&
+        (msgLower.includes("fetch") || msgLower.includes("networkerror") || msgLower.includes("load failed"));
+      const message = isNetworkErr
+        ? "Unable to reach server. Please ensure the backend is running."
+        : err.message || "Failed to sign in. Please verify your credentials.";
 
       setError(message);
       toast.error(message);

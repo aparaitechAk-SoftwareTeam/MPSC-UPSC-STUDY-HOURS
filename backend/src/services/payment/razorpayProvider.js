@@ -16,7 +16,7 @@ class RazorpayProvider {
 
     if (!keyId || !keySecret) {
       throw new Error(
-        'Razorpay credentials missing. Please configure RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in backend/.env'
+        'Razorpay credentials missing. Configure RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET.'
       );
     }
 
@@ -65,35 +65,41 @@ class RazorpayProvider {
   }
 
   /**
-   * Verify Razorpay payment signature
+   * Verify Razorpay payment signature and confirm captured payment.
    */
-  async verifyPayment({ orderId, paymentId, signature }) {
+  async verifyPayment({ orderId, paymentId, signature, expectedAmount, expectedCurrency }) {
     const { keySecret } = this.getCredentials();
 
-    if (!signature) {
+    if (
+      typeof orderId !== 'string' ||
+      typeof paymentId !== 'string' ||
+      typeof signature !== 'string' ||
+      !orderId.trim() ||
+      !paymentId.trim() ||
+      !signature.trim()
+    ) {
       return {
         success: false,
         status: 'failed',
         orderId,
         paymentId,
-        failureReason: 'Missing Razorpay cryptographic signature'
+        failureReason: 'Missing Razorpay payment verification details'
       };
     }
 
+    const cleanSignature = signature.trim();
     const expectedSignature = crypto
       .createHmac('sha256', keySecret)
       .update(`${orderId}|${paymentId}`)
       .digest('hex');
 
-    // Secure timing-safe signature comparison
     let isValid = false;
-    try {
-      isValid = crypto.timingSafeEqual(
-        Buffer.from(expectedSignature, 'utf8'),
-        Buffer.from(signature, 'utf8')
-      );
-    } catch {
-      isValid = false;
+    if (/^[0-9a-fA-F]{64}$/.test(cleanSignature)) {
+      const expectedBuffer = Buffer.from(expectedSignature, 'hex');
+      const receivedBuffer = Buffer.from(cleanSignature, 'hex');
+      isValid =
+        expectedBuffer.length === receivedBuffer.length &&
+        crypto.timingSafeEqual(expectedBuffer, receivedBuffer);
     }
 
     if (!isValid) {
@@ -102,17 +108,71 @@ class RazorpayProvider {
         status: 'failed',
         orderId,
         paymentId,
-        failureReason: 'Invalid payment signature. Verification failed.'
+        failureReason: 'Invalid Razorpay payment signature'
       };
     }
 
-    // Optional verification against Razorpay API
-    let paymentDetails = null;
+    // Confirm payment directly with Razorpay.
+    // Never treat an API fetch failure as a successful payment.
+    let paymentDetails;
+
     try {
       const instance = this.getInstance();
       paymentDetails = await instance.payments.fetch(paymentId);
-    } catch (apiErr) {
-      console.warn('[Razorpay] Payment fetch notice:', apiErr.message);
+    } catch (error) {
+      console.error('[Razorpay] Payment verification API failed:', error.message);
+      throw new Error('Unable to verify payment with Razorpay. Please retry.');
+    }
+
+    if (!paymentDetails || paymentDetails.order_id !== orderId) {
+      return {
+        success: false,
+        status: 'failed',
+        orderId,
+        paymentId,
+        failureReason: 'Payment does not belong to the requested order'
+      };
+    }
+
+    if (
+      expectedAmount !== undefined &&
+      expectedAmount !== null &&
+      Number(paymentDetails.amount) !== Number(expectedAmount)
+    ) {
+      return {
+        success: false,
+        status: 'failed',
+        orderId,
+        paymentId,
+        failureReason: 'Payment amount does not match order amount'
+      };
+    }
+
+    if (
+      expectedCurrency &&
+      paymentDetails.currency &&
+      String(paymentDetails.currency).toUpperCase() !== String(expectedCurrency).toUpperCase()
+    ) {
+      return {
+        success: false,
+        status: 'failed',
+        orderId,
+        paymentId,
+        failureReason: 'Payment currency does not match order currency'
+      };
+    }
+
+    if (
+      paymentDetails.status !== 'captured' ||
+      paymentDetails.captured !== true
+    ) {
+      return {
+        success: false,
+        status: paymentDetails.status || 'failed',
+        orderId,
+        paymentId,
+        failureReason: 'Payment has not been captured by Razorpay'
+      };
     }
 
     return {
@@ -120,11 +180,12 @@ class RazorpayProvider {
       status: 'success',
       orderId,
       paymentId,
-      signature,
-      paymentMethod: paymentDetails?.method || 'razorpay',
+      signature: cleanSignature,
+      paymentMethod: paymentDetails.method || 'razorpay',
       paymentDetails
     };
   }
+
 
   /**
    * Verify Webhook Signature using raw request body

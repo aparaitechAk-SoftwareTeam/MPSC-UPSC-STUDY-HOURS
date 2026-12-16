@@ -2,6 +2,11 @@
 
 const topicProgressSchema = new mongoose.Schema(
   {
+    id: {
+      type: String,
+      default: null,
+      trim: true
+    },
     userId: {
       type: String,
       required: true,
@@ -21,9 +26,34 @@ const topicProgressSchema = new mongoose.Schema(
       enum: ['Not Started', 'In Progress', 'Completed', 'To Revise'],
       default: 'Not Started',
       required: true
+    },
+    targetDate: {
+      type: String,
+      default: null
+    },
+    timeSpentMinutes: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    revisionCount: {
+      type: Number,
+      default: 0,
+      min: 0
+    },
+    completionPercentage: {
+      type: Number,
+      default: 0,
+      min: 0,
+      max: 100
+    },
+    updatedAt: {
+      type: String,
+      default: null
     }
   },
   {
+    collection: 'topicProgress',
     timestamps: false,
     versionKey: false
   }

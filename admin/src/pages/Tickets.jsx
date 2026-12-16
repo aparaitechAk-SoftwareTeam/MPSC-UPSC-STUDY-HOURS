@@ -35,24 +35,12 @@ import {
   AlertDialogAction,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
+import { getAdminApiBase, formatSafeDateTime } from "@/lib/api";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:4000/api";
+const API = getAdminApiBase();
 
 function formatDateTime(isoString) {
-  if (!isoString) return "N/A";
-  try {
-    const d = new Date(isoString);
-    return d.toLocaleString("en-IN", {
-      day: "numeric",
-      month: "short",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
-  } catch {
-    return isoString;
-  }
+  return formatSafeDateTime(isoString);
 }
 
 function getCategoryIcon(type) {
@@ -111,7 +99,10 @@ export default function TicketsPage({ onSignOut }) {
 
   const fetchTickets = useCallback(async (isManualRefresh = false) => {
     const token = localStorage.getItem("abhyas_admin_token");
-    if (!token) return;
+    if (!token) {
+      setLoading(false);
+      return;
+    }
 
     if (isManualRefresh) {
       setRefreshing(true);
@@ -283,21 +274,13 @@ export default function TicketsPage({ onSignOut }) {
   return (
     <AppShell title="Ticket Management" onSignOut={onSignOut}>
       <div className="flex flex-col gap-6">
-        {/* Top Header & Breadcrumb */}
+        {/* Support Hub Subtitle & Refresh */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground mb-1">
-              <span>Management</span>
-              <span>/</span>
-              <span className="text-foreground font-semibold">Ticket Management</span>
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
-              Student Ticket Management
-              <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full font-semibold bg-primary/10 text-primary border border-primary/20">
-                <Ticket size={13} /> Support Hub
-              </span>
-            </h1>
-            <p className="text-xs sm:text-sm text-muted-foreground mt-0.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full font-semibold bg-primary/10 text-primary border border-primary/20">
+              <Ticket size={13} /> Support Hub
+            </span>
+            <p className="text-xs sm:text-sm text-muted-foreground">
               Review student issues, answer support queries, and manage ticket resolution in real time.
             </p>
           </div>
@@ -625,7 +608,7 @@ export default function TicketsPage({ onSignOut }) {
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-foreground/50 backdrop-blur-sm animate-in fade-in duration-200"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200"
         >
           <div className="relative flex flex-col w-full max-w-2xl max-h-[90vh] rounded-2xl border bg-card shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
             {/* Modal Header */}
@@ -880,7 +863,10 @@ export default function TicketsPage({ onSignOut }) {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isUpdatingStatus}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => handleUpdateStatus("Resolved")}
+              onClick={(e) => {
+                e.preventDefault();
+                handleUpdateStatus("Resolved");
+              }}
               disabled={isUpdatingStatus}
               className="bg-emerald-600 text-white hover:bg-emerald-700"
             >

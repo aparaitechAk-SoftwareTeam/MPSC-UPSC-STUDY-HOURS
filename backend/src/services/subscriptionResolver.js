@@ -95,7 +95,11 @@ class SubscriptionResolver {
           'Daily study goals & planner',
           'Cloud backup & multi-device sync'
         ],
-        paymentMethod: payment?.paymentMethod || 'simulated',
+        paymentMethod:
+          payment?.paymentMethod ||
+          (activeSub.grantedBy === 'complimentary' || activeSub.grantedBy === 'admin'
+            ? 'complimentary'
+            : 'razorpay'),
         paymentId: payment?.paymentId || activeSub.paymentId || 'N/A',
         orderId: payment?.orderId || '',
         transactionId: payment?.paymentId || activeSub.paymentId || 'N/A',
@@ -103,7 +107,7 @@ class SubscriptionResolver {
         isTest,
         grantedBy: activeSub.grantedBy,
         subscriptionId: activeSub.id,
-        autoRenew: activeSub.status === 'active' && activeSub.grantedBy !== 'complimentary' && activeSub.grantedBy !== 'admin',
+        autoRenew: Boolean(activeSub.autoRenew) && activeSub.status === 'active' && activeSub.grantedBy !== 'complimentary' && activeSub.grantedBy !== 'admin',
         cancellationScheduled: activeSub.status === 'cancellation_scheduled'
       };
     }
@@ -116,7 +120,7 @@ class SubscriptionResolver {
     // Always ensure User document is marked 'free' when no active subscription exists
     await User.updateOne(
       { id: userId },
-      { $set: { subscriptionTier: 'free', subscriptionExpiresAt: '' } }
+      { $set: { subscriptionTier: 'free', subscriptionPlan: '', subscriptionExpiresAt: '' } }
     ).catch(() => {});
 
     if (recentSub) {
@@ -204,6 +208,12 @@ class SubscriptionResolver {
     };
     activeSub.notes = (activeSub.notes ? activeSub.notes + ' | ' : '') + `Cancellation scheduled: ${reason || 'User requested'}`;
     await activeSub.save();
+
+    // Ensure no secondary active subscription remains active for this user
+    await Subscription.updateMany(
+      { userId, id: { $ne: activeSub.id }, status: 'active' },
+      { $set: { status: 'cancellation_scheduled', autoRenew: false, updatedAt: new Date() } }
+    ).catch(() => {});
 
     // Create Audit Log
     const auditLog = new SubscriptionAuditLog({

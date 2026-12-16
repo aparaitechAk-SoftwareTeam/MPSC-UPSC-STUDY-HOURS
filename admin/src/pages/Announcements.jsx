@@ -37,13 +37,15 @@ import {
   AlertDialogAction,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
+import { getAdminApiBase, parseApiResponse, formatSafeDateTime } from "@/lib/api";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:4000/api";
+const API = getAdminApiBase();
 
 export default function AnnouncementsPage({ onSignOut }) {
   const [announcements, setAnnouncements] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [showCreateForm, setShowCreateForm] = useState(false);
 
@@ -61,26 +63,31 @@ export default function AnnouncementsPage({ onSignOut }) {
   // Fetch announcements from the real backend (GET /api/notifications)
   const fetchAnnouncements = useCallback(async (isRefresh = false) => {
     const token = localStorage.getItem("abhyas_admin_token");
-    if (!token) return;
+    if (!token) {
+      setLoading(false);
+      return;
+    }
 
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
+    setError("");
 
     try {
       const res = await fetch(API + "/notifications", {
         headers: { Authorization: "Bearer " + token },
       });
 
+      const data = await parseApiResponse(res);
       if (!res.ok) {
-        throw new Error(`Failed to load announcements (HTTP ${res.status})`);
+        throw new Error(data.error || `Failed to load announcements (HTTP ${res.status})`);
       }
 
-      const data = await res.json();
       setAnnouncements(Array.isArray(data) ? data : []);
       if (isRefresh) {
         toast.success("Announcements refreshed");
       }
     } catch (err) {
+      setError(err.message || "Could not load announcements");
       toast.error(err.message || "Could not load announcements");
     } finally {
       setLoading(false);
@@ -130,7 +137,7 @@ export default function AnnouncementsPage({ onSignOut }) {
         }),
       });
 
-      const data = await res.json();
+      const data = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || "Failed to broadcast announcement");
       }
@@ -162,33 +169,32 @@ export default function AnnouncementsPage({ onSignOut }) {
     toast.info("Announcement copied to composer. Review and send when ready.");
   };
 
-  // Action: Attempt Delete (checks backend support)
+  // Action: Delete Announcement via DELETE /api/admin/notifications/:id
   const handleConfirmDelete = async () => {
     if (!deleteItem) return;
     setIsDeleting(true);
     const token = localStorage.getItem("abhyas_admin_token");
 
     try {
-      // Backend inspection: DELETE /api/admin/notifications/:id does not exist
       const res = await fetch(`${API}/admin/notifications/${deleteItem.id}`, {
         method: "DELETE",
         headers: {
           Authorization: "Bearer " + token,
         },
       });
-
+      const data = await parseApiResponse(res);
       if (!res.ok) {
-        throw new Error(`Endpoint not supported (HTTP ${res.status})`);
+        throw new Error(data.error || `Failed to delete announcement (HTTP ${res.status})`);
       }
 
       toast.success("Announcement deleted successfully");
       setDeleteItem(null);
+      window.dispatchEvent(new Event("abhyas:notifications_updated"));
       await fetchAnnouncements(false);
-    } catch {
+    } catch (err) {
       setDeleteItem(null);
-      toast.error("Announcement Deletion Unavailable", {
-        description:
-          "The backend server does not provide an endpoint to delete broadcast announcements. The announcement record was NOT modified.",
+      toast.error("Failed to Delete Announcement", {
+        description: err?.message || "Please try again.",
         duration: 7000,
       });
     } finally {
@@ -223,18 +229,15 @@ export default function AnnouncementsPage({ onSignOut }) {
   return (
     <AppShell title="Announcements" onSignOut={onSignOut}>
       <div className="flex flex-col gap-6">
-        {/* Page Header & Breadcrumb */}
+        {/* Top Bar & Actions */}
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-1">
-              <span>Management</span>
-              <ChevronRight className="h-3 w-3" />
-              <span className="font-semibold text-foreground">Announcements</span>
-            </div>
-            <h1 className="text-2xl font-extrabold tracking-tight">Announcements</h1>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <p className="text-xs text-muted-foreground">
               Create, broadcast, and inspect study reminders and platform messages sent to aspirants.
             </p>
+            {error && (
+              <p className="mt-1.5 text-xs font-medium text-destructive">{error}</p>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -264,9 +267,9 @@ export default function AnnouncementsPage({ onSignOut }) {
         {/* B. Summary Cards */}
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div className="card-surface p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-muted-foreground">Total Announcements</span>
-              <div className="grid h-8 w-8 place-items-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground leading-tight">Total Announcements</span>
+              <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-400">
                 <Megaphone className="h-4 w-4" />
               </div>
             </div>
@@ -275,9 +278,9 @@ export default function AnnouncementsPage({ onSignOut }) {
           </div>
 
           <div className="card-surface p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-muted-foreground">Broadcast to All</span>
-              <div className="grid h-8 w-8 place-items-center rounded-lg bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground leading-tight">Broadcast to All</span>
+              <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
                 <Users className="h-4 w-4" />
               </div>
             </div>
@@ -616,7 +619,10 @@ export default function AnnouncementsPage({ onSignOut }) {
           <AlertDialogFooter>
             <AlertDialogCancel disabled={isSubmitting}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleSendAnnouncement}
+              onClick={(e) => {
+                e.preventDefault();
+                handleSendAnnouncement();
+              }}
               disabled={isSubmitting}
               className="font-semibold"
             >
@@ -775,7 +781,7 @@ export default function AnnouncementsPage({ onSignOut }) {
                     </p>
                   </div>
                   <p className="text-xs text-destructive">
-                    This will test the backend server endpoint for announcement deletion. If unsupported by the server, your data will remain unchanged.
+                    This action permanently deletes the announcement from the database and removes it from student notification queues.
                   </p>
                 </div>
               </AlertDialogDescription>
@@ -786,9 +792,12 @@ export default function AnnouncementsPage({ onSignOut }) {
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               disabled={isDeleting}
-              onClick={handleConfirmDelete}
+              onClick={(e) => {
+                e.preventDefault();
+                handleConfirmDelete();
+              }}
             >
-              {isDeleting ? "Checking..." : "Confirm Delete"}
+              {isDeleting ? "Deleting..." : "Confirm Delete"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
