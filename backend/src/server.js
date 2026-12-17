@@ -2185,83 +2185,362 @@ app.patch('/api/topic-progress/:topicId', auth(), async (req, res) => {
 
 
 
-app.get('/api/analytics', auth(), async (req, res) => {
+const ANALYTICS_FREE_DAYS = 3;
+const ANALYTICS_TESTING_ALLOWANCE_ENABLED = process.env.ANALYTICS_TESTING_ALLOWANCE_ENABLED !== 'false';
+const ANALYTICS_TEST_MAX_ATTEMPTS = Math.max(0, Number(process.env.ANALYTICS_TEST_MAX_ATTEMPTS ?? 5));
+
+async function getStudentAnalyticsAccess(userId, role) {
+    let isPremium = role === 'admin';
+    if (!isPremium) {
+        try {
+            const sub = await subscriptionResolver.resolveUserSubscription(userId);
+            isPremium = Boolean(sub && sub.hasAccess);
+        } catch {
+            isPremium = false;
+        }
+    }
+
+    const testAttemptsUsed = await withDb(
+        async () => {
+            const u = await User.findOne({ id: userId }, 'analyticsTestAttemptsUsed').lean();
+            return Math.max(0, Number(u?.analyticsTestAttemptsUsed || 0));
+        },
+        () => {
+            const jUser = (readJsonDb().users || []).find(u => u.id === userId);
+            return Math.max(0, Number(jUser?.analyticsTestAttemptsUsed || 0));
+        }
+    );
+
+    const testAttemptsRemaining = ANALYTICS_TESTING_ALLOWANCE_ENABLED
+        ? Math.max(0, ANALYTICS_TEST_MAX_ATTEMPTS - testAttemptsUsed)
+        : 0;
+
+    return {
+        isPremium,
+        freeDays: ANALYTICS_FREE_DAYS,
+        testingEnabled: ANALYTICS_TESTING_ALLOWANCE_ENABLED,
+        testAttemptsUsed,
+        testAttemptsMax: ANALYTICS_TEST_MAX_ATTEMPTS,
+        testAttemptsRemaining,
+        canUnlockRestricted: isPremium || (ANALYTICS_TESTING_ALLOWANCE_ENABLED && testAttemptsRemaining > 0)
+    };
+}
+
+function buildAnalyticsPayload(allSessions, { daysLimit = 30 } = {}) {
+    const now = new Date();
+    const today = new Date(Date.UTC(
+        now.getUTCFullYear(),
+        now.getUTCMonth(),
+        now.getUTCDate()
+    ));
+
+    const windowDays = Math.max(1, Number(daysLimit) || 30);
+    const cutoffDate = new Date(today);
+    cutoffDate.setUTCDate(today.getUTCDate() - (windowDays - 1));
+    const cutoffStr = cutoffDate.toISOString().slice(0, 10);
+
+    const scopedSessions = windowDays >= 30
+        ? (allSessions || [])
+        : (allSessions || []).filter(s => String(s.startedAt || '').slice(0, 10) >= cutoffStr);
+
+    const minutes = scopedSessions.reduce((a, x) => a + (Number(x.minutes) || 0), 0);
+    const focus = scopedSessions.length
+        ? Math.round(scopedSessions.reduce((a, x) => a + (Number(x.focusScore) || 0), 0) / scopedSessions.length)
+        : 0;
+
+    const daily = Array.from({ length: windowDays }, (_, index) => {
+        const date = new Date(today);
+        date.setUTCDate(today.getUTCDate() - (windowDays - 1 - index));
+        return {
+            date: date.toISOString().slice(0, 10),
+            minutes: 0
+        };
+    });
+
+    const dailyByDate = new Map(daily.map(day => [day.date, day]));
+
+    for (const session of scopedSessions) {
+        const date = (session.startedAt || '').slice(0, 10);
+        const day = dailyByDate.get(date);
+        if (day) {
+            day.minutes += Number(session.minutes) || 0;
+        }
+    }
+
+    const studiedDates = new Set(
+        scopedSessions
+            .filter(session => Number(session.minutes) > 0)
+            .map(session => (session.startedAt || '').slice(0, 10))
+            .filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date))
+    );
+
+    let currentStreak = 0;
+    const streakCursor = new Date(today);
+    if (!studiedDates.has(streakCursor.toISOString().slice(0, 10))) {
+        streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
+    }
+    while (studiedDates.has(streakCursor.toISOString().slice(0, 10))) {
+        currentStreak += 1;
+        streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
+    }
+
+    const daysStudiedLast30 = daily.filter(day => day.minutes > 0).length;
+
+    return {
+        sessionCount: scopedSessions.length,
+        totalMinutes: minutes,
+        averageFocus: focus,
+        currentStreak,
+        daysStudiedLast30,
+        daily,
+        weekly: scopedSessions.slice(-7).map(s => ({
+            date: (s.startedAt || '').slice(0, 10),
+            minutes: Number(s.minutes) || 0
+        }))
+    };
+}
+
+app.get('/api/analytics/access', auth(), async (req, res) => {
     try {
+        const access = await getStudentAnalyticsAccess(req.user.id, req.user.role);
+        res.json(access);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch analytics access status' });
+    }
+});
+
+app.post('/api/analytics/open', auth(), async (req, res) => {
+    let reservedAttempt = false;
+    try {
+        const accessBefore = await getStudentAnalyticsAccess(req.user.id, req.user.role);
+
+        if (accessBefore.isPremium) {
+            const sessions = await withDb(
+                () => Session.find({ userId: req.user.id }).sort({ startedAt: 1 }).lean(),
+                () => (readJsonDb().sessions || []).filter(s => s.userId === req.user.id)
+            );
+            return res.json({
+                ...buildAnalyticsPayload(sessions, { daysLimit: 30 }),
+                access: { ...accessBefore, fullAccessGranted: true, isTemporaryTestingAccess: false }
+            });
+        }
+
+        if (!ANALYTICS_TESTING_ALLOWANCE_ENABLED || ANALYTICS_TEST_MAX_ATTEMPTS <= 0) {
+            return res.status(403).json({
+                success: false,
+                code: 'PREMIUM_REQUIRED',
+                error: 'You have used all 5 free Analytics access attempts. Upgrade to Premium to unlock complete Analytics.',
+                access: { ...accessBefore, fullAccessGranted: false }
+            });
+        }
+
+        const updatedUsed = await withDb(
+            async () => {
+                const updatedUser = await User.findOneAndUpdate(
+                    {
+                        id: req.user.id,
+                        $or: [
+                            { analyticsTestAttemptsUsed: { $exists: false } },
+                            { analyticsTestAttemptsUsed: { $lt: ANALYTICS_TEST_MAX_ATTEMPTS } }
+                        ]
+                    },
+                    { $inc: { analyticsTestAttemptsUsed: 1 } },
+                    { returnDocument: 'after' }
+                ).lean();
+                if (!updatedUser) return null;
+                const db = readJsonDb();
+                const jUser = (db.users || []).find(u => u.id === req.user.id);
+                if (jUser) {
+                    jUser.analyticsTestAttemptsUsed = Number(updatedUser.analyticsTestAttemptsUsed || 0);
+                    writeJsonDb(db);
+                }
+                return Number(updatedUser.analyticsTestAttemptsUsed || 0);
+            },
+            () => {
+                const db = readJsonDb();
+                const jUser = (db.users || []).find(u => u.id === req.user.id);
+                if (!jUser) return null;
+                const used = Number(jUser.analyticsTestAttemptsUsed || 0);
+                if (used >= ANALYTICS_TEST_MAX_ATTEMPTS) return null;
+                jUser.analyticsTestAttemptsUsed = used + 1;
+                writeJsonDb(db);
+                return jUser.analyticsTestAttemptsUsed;
+            }
+        );
+
+        if (updatedUsed === null) {
+            return res.status(403).json({
+                success: false,
+                code: 'PREMIUM_REQUIRED',
+                error: 'You have used all 5 free Analytics access attempts. Upgrade to Premium to unlock complete Analytics.',
+                access: {
+                    ...accessBefore,
+                    testAttemptsUsed: ANALYTICS_TEST_MAX_ATTEMPTS,
+                    testAttemptsRemaining: 0,
+                    canUnlockRestricted: false,
+                    fullAccessGranted: false
+                }
+            });
+        }
+
+        reservedAttempt = true;
+
         const sessions = await withDb(
             () => Session.find({ userId: req.user.id }).sort({ startedAt: 1 }).lean(),
             () => (readJsonDb().sessions || []).filter(s => s.userId === req.user.id)
         );
-        const minutes = sessions.reduce((a, x) => a + (Number(x.minutes) || 0), 0);
-        const focus = sessions.length
-            ? Math.round(sessions.reduce((a, x) => a + (Number(x.focusScore) || 0), 0) / sessions.length)
-            : 0;
 
-        // Generate the last 30 UTC calendar days, including zero-study days.
-        const now = new Date();
-        const today = new Date(Date.UTC(
-            now.getUTCFullYear(),
-            now.getUTCMonth(),
-            now.getUTCDate()
-        ));
-
-        const daily = Array.from({ length: 30 }, (_, index) => {
-            const date = new Date(today);
-            date.setUTCDate(today.getUTCDate() - (29 - index));
-
-            return {
-                date: date.toISOString().slice(0, 10),
-                minutes: 0
-            };
-        });
-
-        const dailyByDate = new Map(
-            daily.map(day => [day.date, day])
-        );
-
-        // Add all sessions from each day together.
-        for (const session of sessions) {
-            const date = (session.startedAt || '').slice(0, 10);
-            const day = dailyByDate.get(date);
-
-            if (day) {
-                day.minutes += Number(session.minutes) || 0;
+        const remaining = Math.max(0, ANALYTICS_TEST_MAX_ATTEMPTS - updatedUsed);
+        res.json({
+            ...buildAnalyticsPayload(sessions, { daysLimit: ANALYTICS_FREE_DAYS }),
+            access: {
+                isPremium: false,
+                freeDays: ANALYTICS_FREE_DAYS,
+                testingEnabled: ANALYTICS_TESTING_ALLOWANCE_ENABLED,
+                testAttemptsUsed: updatedUsed,
+                testAttemptsMax: ANALYTICS_TEST_MAX_ATTEMPTS,
+                testAttemptsRemaining: remaining,
+                canUnlockRestricted: remaining > 0,
+                fullAccessGranted: false,
+                isTemporaryTestingAccess: true
             }
+        });
+    } catch (err) {
+        if (reservedAttempt) {
+            await User.updateOne(
+                { id: req.user.id, analyticsTestAttemptsUsed: { $gt: 0 } },
+                { $inc: { analyticsTestAttemptsUsed: -1 } }
+            ).catch(() => {});
+        }
+        res.status(500).json({ error: 'Failed to open analytics' });
+    }
+});
+
+app.post('/api/analytics/unlock-testing', auth(), async (req, res) => {
+    let reservedAttempt = false;
+    try {
+        const accessBefore = await getStudentAnalyticsAccess(req.user.id, req.user.role);
+
+        if (accessBefore.isPremium) {
+            const sessions = await withDb(
+                () => Session.find({ userId: req.user.id }).sort({ startedAt: 1 }).lean(),
+                () => (readJsonDb().sessions || []).filter(s => s.userId === req.user.id)
+            );
+            return res.json({
+                ...buildAnalyticsPayload(sessions, { daysLimit: 30 }),
+                access: { ...accessBefore, fullAccessGranted: true, isTemporaryTestingAccess: false }
+            });
         }
 
-        const studiedDates = new Set(
-            sessions
-                .filter(session => Number(session.minutes) > 0)
-                .map(session => (session.startedAt || '').slice(0, 10))
-                .filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date))
+        if (!ANALYTICS_TESTING_ALLOWANCE_ENABLED || ANALYTICS_TEST_MAX_ATTEMPTS <= 0) {
+            return res.status(403).json({
+                success: false,
+                code: 'PREMIUM_REQUIRED',
+                error: 'Full analytics requires an active Premium subscription.',
+                access: { ...accessBefore, fullAccessGranted: false }
+            });
+        }
+
+        const updatedUsed = await withDb(
+            async () => {
+                const updatedUser = await User.findOneAndUpdate(
+                    {
+                        id: req.user.id,
+                        $or: [
+                            { analyticsTestAttemptsUsed: { $exists: false } },
+                            { analyticsTestAttemptsUsed: { $lt: ANALYTICS_TEST_MAX_ATTEMPTS } }
+                        ]
+                    },
+                    { $inc: { analyticsTestAttemptsUsed: 1 } },
+                    { returnDocument: 'after' }
+                ).lean();
+                if (!updatedUser) return null;
+                const db = readJsonDb();
+                const jUser = (db.users || []).find(u => u.id === req.user.id);
+                if (jUser) {
+                    jUser.analyticsTestAttemptsUsed = Number(updatedUser.analyticsTestAttemptsUsed || 0);
+                    writeJsonDb(db);
+                }
+                return Number(updatedUser.analyticsTestAttemptsUsed || 0);
+            },
+            () => {
+                const db = readJsonDb();
+                const jUser = (db.users || []).find(u => u.id === req.user.id);
+                if (!jUser) return null;
+                const used = Number(jUser.analyticsTestAttemptsUsed || 0);
+                if (used >= ANALYTICS_TEST_MAX_ATTEMPTS) return null;
+                jUser.analyticsTestAttemptsUsed = used + 1;
+                writeJsonDb(db);
+                return jUser.analyticsTestAttemptsUsed;
+            }
         );
 
-        // Current streak: count consecutive study days, starting today
-        // or yesterday if no session has been recorded today.
-        let currentStreak = 0;
-        const streakCursor = new Date(today);
-
-        if (!studiedDates.has(streakCursor.toISOString().slice(0, 10))) {
-            streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
+        if (updatedUsed === null) {
+            return res.status(403).json({
+                success: false,
+                code: 'PREMIUM_REQUIRED',
+                error: `You have used all ${ANALYTICS_TEST_MAX_ATTEMPTS} temporary testing attempts. Upgrade to Premium for unlimited analytics.`,
+                access: {
+                    ...accessBefore,
+                    testAttemptsUsed: ANALYTICS_TEST_MAX_ATTEMPTS,
+                    testAttemptsRemaining: 0,
+                    canUnlockRestricted: false,
+                    fullAccessGranted: false
+                }
+            });
         }
 
-        while (studiedDates.has(streakCursor.toISOString().slice(0, 10))) {
-            currentStreak += 1;
-            streakCursor.setUTCDate(streakCursor.getUTCDate() - 1);
-        }
+        reservedAttempt = true;
 
-        const daysStudiedLast30 = daily.filter(day => day.minutes > 0).length;
+        const sessions = await withDb(
+            () => Session.find({ userId: req.user.id }).sort({ startedAt: 1 }).lean(),
+            () => (readJsonDb().sessions || []).filter(s => s.userId === req.user.id)
+        );
+
+        const remaining = Math.max(0, ANALYTICS_TEST_MAX_ATTEMPTS - updatedUsed);
+        res.json({
+            ...buildAnalyticsPayload(sessions, { daysLimit: 30 }),
+            access: {
+                isPremium: false,
+                freeDays: ANALYTICS_FREE_DAYS,
+                testingEnabled: ANALYTICS_TESTING_ALLOWANCE_ENABLED,
+                testAttemptsUsed: updatedUsed,
+                testAttemptsMax: ANALYTICS_TEST_MAX_ATTEMPTS,
+                testAttemptsRemaining: remaining,
+                canUnlockRestricted: remaining > 0,
+                fullAccessGranted: true,
+                isTemporaryTestingAccess: true
+            }
+        });
+    } catch (err) {
+        if (reservedAttempt) {
+            await User.updateOne(
+                { id: req.user.id, analyticsTestAttemptsUsed: { $gt: 0 } },
+                { $inc: { analyticsTestAttemptsUsed: -1 } }
+            ).catch(() => {});
+        }
+        res.status(500).json({ error: 'Failed to unlock analytics testing access' });
+    }
+});
+
+app.get('/api/analytics', auth(), async (req, res) => {
+    try {
+        const access = await getStudentAnalyticsAccess(req.user.id, req.user.role);
+        const sessions = await withDb(
+            () => Session.find({ userId: req.user.id }).sort({ startedAt: 1 }).lean(),
+            () => (readJsonDb().sessions || []).filter(s => s.userId === req.user.id)
+        );
+
+        const daysLimit = access.isPremium ? 30 : ANALYTICS_FREE_DAYS;
+        const payload = buildAnalyticsPayload(sessions, { daysLimit });
 
         res.json({
-            sessionCount: sessions.length,
-            totalMinutes: minutes,
-            averageFocus: focus,
-            currentStreak,
-            daysStudiedLast30,
-            daily,
-            weekly: sessions.slice(-7).map(s => ({
-                date: (s.startedAt || '').slice(0, 10),
-                minutes: Number(s.minutes) || 0
-            }))
+            ...payload,
+            access: {
+                ...access,
+                fullAccessGranted: access.isPremium,
+                isTemporaryTestingAccess: false
+            }
         });
     } catch (err) {
         console.error('Failed to calculate analytics:', err);

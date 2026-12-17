@@ -27,6 +27,8 @@ export default function SettingsScreen({
   theme,
   dailyGoalHours = 8,
   onUpdateDailyGoal,
+  analyticsAccess = null,
+  onUpgradeToPremium,
   onBack,
   onSignOut,
   onOpenReminders,
@@ -266,10 +268,39 @@ export default function SettingsScreen({
           { id: 'Planner', name: lang === 'mr' ? 'स्टडी प्लॅनर' : 'Study Planner', icon: 'calendar-outline', desc: lang === 'mr' ? 'आजचे, उद्याचे व साप्ताहिक अभ्यास नियोजन' : 'Plan study targets for today & tomorrow', color: '#10b981', bg: isDarkMode ? '#153e30' : '#ecfdf5' },
           { id: 'Analytics', name: lang === 'mr' ? 'अभ्यास विश्लेषण' : 'Study Analytics', icon: 'analytics-outline', desc: lang === 'mr' ? 'अभ्यास तास, सातत्य व विषयवार अहवाल' : 'Study trends, charts & subject breakdown', color: '#f59e0b', bg: isDarkMode ? '#3b2f15' : '#fffbeb' },
           { id: 'Ticket Support', name: lang === 'mr' ? 'सपोर्ट व मदत' : 'Ticket Support', icon: 'headset-outline', desc: lang === 'mr' ? 'मार्गदर्शक मदत, शंका व तक्रार निवारण' : 'Ask doubts & reach academic support', color: '#ec4899', bg: isDarkMode ? '#3f182c' : '#fdf2f8' }
-        ].map((item, idx, arr) => (
+        ].map((item, idx, arr) => {
+          const isAnalyticsItem = item.id === 'Analytics';
+          const analyticsLocked =
+            isAnalyticsItem &&
+            Boolean(analyticsAccess) &&
+            !analyticsAccess.isPremium &&
+            Number(analyticsAccess.testAttemptsRemaining ?? 0) <= 0;
+
+          return (
           <TouchableOpacity
             key={item.id}
             onPress={() => {
+              if (analyticsLocked) {
+                Alert.alert(
+                  'Analytics Limit Reached',
+                  'You have used all 5 free Analytics access attempts. Upgrade to Premium to unlock complete Analytics.',
+                  [
+                    ...(typeof onUpgradeToPremium === 'function'
+                      ? [
+                          {
+                            text: 'Upgrade to Premium',
+                            onPress: () => {
+                              if (onBack) onBack();
+                              onUpgradeToPremium();
+                            }
+                          }
+                        ]
+                      : []),
+                    { text: 'Maybe Later', style: 'cancel' }
+                  ]
+                );
+                return;
+              }
               if (typeof onNavigateTab === 'function') {
                 onNavigateTab(item.id);
               } else if (onBack) {
@@ -281,9 +312,11 @@ export default function SettingsScreen({
               alignItems: 'center',
               padding: 14,
               borderBottomWidth: idx < arr.length - 1 ? 1 : 0,
-              borderBottomColor: C.line
+              borderBottomColor: C.line,
+              opacity: analyticsLocked ? 0.62 : 1
             }}
             accessibilityLabel={item.name}
+            accessibilityState={{ disabled: analyticsLocked }}
           >
             <View
               style={{
@@ -296,15 +329,37 @@ export default function SettingsScreen({
                 marginRight: 12
               }}
             >
-              <Ionicons name={item.icon} size={20} color={item.color || C.blue} />
+              <Ionicons
+                name={analyticsLocked ? 'lock-closed-outline' : item.icon}
+                size={20}
+                color={analyticsLocked ? '#d97706' : (item.color || C.blue)}
+              />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={txt(14, true, C.ink)}>{item.name}</Text>
-              <Text style={[txt(12, false, C.muted), { marginTop: 2 }]}>{item.desc}</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <Text style={txt(14, true, C.ink)}>{item.name}</Text>
+                {analyticsLocked && (
+                  <View style={{ backgroundColor: '#fef3c7', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                    <Text style={{ fontSize: 9, fontWeight: '800', color: '#b45309' }}>PREMIUM</Text>
+                  </View>
+                )}
+              </View>
+              <Text style={[txt(12, false, C.muted), { marginTop: 2 }]}>
+                {analyticsLocked
+                  ? 'You have used all 5 free Analytics access attempts. Upgrade to Premium.'
+                  : isAnalyticsItem && analyticsAccess && !analyticsAccess.isPremium
+                    ? `${item.desc} (${analyticsAccess.testAttemptsRemaining} of ${analyticsAccess.testAttemptsMax} free opens left)`
+                    : item.desc}
+              </Text>
             </View>
-            <Ionicons name="chevron-forward" size={18} color={C.muted} />
+            <Ionicons
+              name={analyticsLocked ? 'lock-closed' : 'chevron-forward'}
+              size={18}
+              color={analyticsLocked ? '#d97706' : C.muted}
+            />
           </TouchableOpacity>
-        ))}
+          );
+        })}
       </View>
 
       {/* SECTION: Daily Study Target */}

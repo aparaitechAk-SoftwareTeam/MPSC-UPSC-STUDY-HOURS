@@ -1,11 +1,13 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   View,
   Text,
   ScrollView,
   TouchableOpacity,
   StyleSheet,
-  Platform
+  Platform,
+  Alert,
+  ActivityIndicator
 } from 'react-native';
 import Svg, { Circle, Path, G, Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
@@ -30,14 +32,80 @@ export default function AnalyticsScreen({
   theme,
   isDarkMode = false,
   lang = 'en',
-  analyticsRange = '7',
-  setAnalyticsRange
+  analyticsRange = '3',
+  setAnalyticsRange,
+  req,
+  user,
+  onUpgradeToPremium
 }) {
   const [analyticsTab, setAnalyticsTab] = useState('Overview');
-  const [internalRange, setInternalRange] = useState('7');
+  const [internalRange, setInternalRange] = useState('3');
+  const [unlockedTestingInVisit, setUnlockedTestingInVisit] = useState(false);
+  const [unlockingTesting, setUnlockingTesting] = useState(false);
+  const [upgradePromptVisible, setUpgradePromptVisible] = useState(false);
+  const [accessState, setAccessState] = useState(() => {
+    const a = analytics?.access;
+    if (a && typeof a === 'object') {
+      return {
+        isPremium: Boolean(a.isPremium),
+        freeDays: Number(a.freeDays ?? 3),
+        testingEnabled: a.testingEnabled !== false,
+        testAttemptsUsed: Number(a.testAttemptsUsed ?? 0),
+        testAttemptsMax: Number(a.testAttemptsMax ?? 5),
+        testAttemptsRemaining: Math.max(0, Number(a.testAttemptsRemaining ?? 5))
+      };
+    }
+    return {
+      isPremium: false,
+      freeDays: 3,
+      testingEnabled: true,
+      testAttemptsUsed: 0,
+      testAttemptsMax: 5,
+      testAttemptsRemaining: 5
+    };
+  });
 
-  const range = analyticsRange || internalRange;
+  useEffect(() => {
+    if (analytics?.access && typeof analytics.access === 'object') {
+      const a = analytics.access;
+      setAccessState({
+        isPremium: Boolean(a.isPremium),
+        freeDays: Number(a.freeDays ?? 3),
+        testingEnabled: a.testingEnabled !== false,
+        testAttemptsUsed: Number(a.testAttemptsUsed ?? 0),
+        testAttemptsMax: Number(a.testAttemptsMax ?? 5),
+        testAttemptsRemaining: Math.max(0, Number(a.testAttemptsRemaining ?? 0))
+      });
+    }
+  }, [analytics?.access]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!req) return;
+    req('/analytics/access', 'GET')
+      .then((a) => {
+        if (!cancelled && a && typeof a === 'object') {
+          setAccessState({
+            isPremium: Boolean(a.isPremium),
+            freeDays: Number(a.freeDays ?? 3),
+            testingEnabled: a.testingEnabled !== false,
+            testAttemptsUsed: Number(a.testAttemptsUsed ?? 0),
+            testAttemptsMax: Number(a.testAttemptsMax ?? 5),
+            testAttemptsRemaining: Math.max(0, Number(a.testAttemptsRemaining ?? 0))
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, user?.subscriptionTier]);
+
+  const rawRange = analyticsRange || internalRange;
   const setRange = setAnalyticsRange || setInternalRange;
+  const isPremium = Boolean(accessState.isPremium);
+  const hasFullRangeAccess = isPremium || unlockedTestingInVisit;
+  const range = !hasFullRangeAccess && rawRange !== '3' ? '3' : rawRange;
 
   const t = (key, fallback) => getTranslation(lang, key, fallback);
 
@@ -61,11 +129,23 @@ export default function AnalyticsScreen({
     color
   });
 
+  const freeCutoffStr = useMemo(() => {
+    const now = new Date();
+    const cutoff = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    cutoff.setUTCDate(cutoff.getUTCDate() - (Math.max(1, accessState.freeDays || 3) - 1));
+    return cutoff.toISOString().slice(0, 10);
+  }, [accessState.freeDays]);
+
+  const scopedSessions = useMemo(() => {
+    if (hasFullRangeAccess) return sessions;
+    return (sessions || []).filter((s) => String(s.startedAt || '').slice(0, 10) >= freeCutoffStr);
+  }, [sessions, hasFullRangeAccess, freeCutoffStr]);
+
   const allDaily = Array.isArray(analytics.daily) ? analytics.daily : [];
-  const rangeDaysCount = range === '30' ? 30 : 7;
+  const rangeDaysCount = range === '30' ? 30 : range === '7' ? 7 : 3;
   const rangeStats = useMemo(() => {
-    return calculateRangeStudyStats(sessions, rangeDaysCount);
-  }, [sessions, rangeDaysCount]);
+    return calculateRangeStudyStats(scopedSessions, rangeDaysCount);
+  }, [scopedSessions, rangeDaysCount]);
 
   const chartDays = rangeStats.chartDays;
   const rangeSessions = rangeStats.rangeSessions;
@@ -249,6 +329,27 @@ export default function AnalyticsScreen({
     return hours ? `${hours}${hShort} ${remainder}${mShort}` : `${remainder}${mShort}`;
   };
 
+  const handleSelectRange = async (targetKey) => {
+    if (targetKey === '3' || isPremium) {
+      setUpgradePromptVisible(false);
+      setRange(targetKey);
+      return;
+    }
+
+    setUpgradePromptVisible(true);
+    setRange('3');
+    Alert.alert(
+      'Premium Feature',
+      'Free access includes the latest 3 calendar days (up to 5 Analytics openings). Upgrade to Premium to unlock 7-day and 30-day Analytics.',
+      [
+        ...(onUpgradeToPremium
+          ? [{ text: 'Upgrade to Premium', onPress: () => onUpgradeToPremium() }]
+          : []),
+        { text: 'OK', style: 'cancel' }
+      ]
+    );
+  };
+
   return (
     <View style={{ width: '100%' }}>
       {/* Header and Period Filter */}
@@ -261,34 +362,49 @@ export default function AnalyticsScreen({
 
       {/* Top Range Selector & Tab Navigator */}
       <View style={styles.filterRow}>
-        {/* 7 Days vs 30 Days Filter */}
+        {/* 3 Days (Free) vs 7 Days / 30 Days (Premium / Testing) */}
         <View style={styles.rangeSelector}>
           {[
+            { key: '3', label: t('threeDays', '3 Days') },
             { key: '7', label: t('sevenDays', '7 Days') },
             { key: '30', label: t('thirtyDays', '30 Days') }
-          ].map(item => (
-            <TouchableOpacity
-              key={item.key}
-              onPress={() => setRange(item.key)}
-              style={[
-                styles.rangeButton,
-                {
-                  backgroundColor: range === item.key ? C.blue : C.soft,
-                  borderColor: range === item.key ? C.blue : C.line
-                }
-              ]}
-            >
-              <Text
-                style={{
-                  fontSize: 11,
-                  fontWeight: '700',
-                  color: range === item.key ? '#FFFFFF' : C.blue
-                }}
+          ].map(item => {
+            const locked = !hasFullRangeAccess && item.key !== '3';
+            return (
+              <TouchableOpacity
+                key={item.key}
+                onPress={() => handleSelectRange(item.key)}
+                disabled={unlockingTesting}
+                style={[
+                  styles.rangeButton,
+                  {
+                    backgroundColor: range === item.key ? C.blue : C.soft,
+                    borderColor: range === item.key ? C.blue : C.line,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4
+                  }
+                ]}
               >
-                {item.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
+                {locked && (
+                  <Ionicons
+                    name="lock-closed"
+                    size={10}
+                    color={range === item.key ? '#FFFFFF' : C.blue}
+                  />
+                )}
+                <Text
+                  style={{
+                    fontSize: 11,
+                    fontWeight: '700',
+                    color: range === item.key ? '#FFFFFF' : C.blue
+                  }}
+                >
+                  {item.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
 
         {/* Analytics Tabs */}
@@ -327,6 +443,81 @@ export default function AnalyticsScreen({
           ))}
         </ScrollView>
       </View>
+
+      {/* Temporary Testing Allowance / Premium Upgrade Banner (for non-Premium students) */}
+      {!isPremium && (
+        <View
+          style={{
+            backgroundColor:
+              upgradePromptVisible || accessState.testAttemptsRemaining <= 0
+                ? (isDarkMode ? '#3B290A' : '#FFFBEB')
+                : C.soft,
+            borderWidth: 1,
+            borderColor:
+              upgradePromptVisible || accessState.testAttemptsRemaining <= 0
+                ? C.gold
+                : C.line,
+            borderRadius: 14,
+            padding: 13,
+            marginBottom: 12
+          }}
+        >
+          {unlockingTesting ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <ActivityIndicator size="small" color={C.blue} />
+              <Text style={txt(12, true, C.ink)}>
+                Unlocking Premium testing analytics...
+              </Text>
+            </View>
+          ) : upgradePromptVisible || accessState.testAttemptsRemaining <= 0 ? (
+            <View>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 4 }}>
+                <Ionicons name="lock-closed" size={16} color={C.gold} />
+                <Text style={txt(13, true, C.ink)}>
+                  Premium Analytics Locked
+                </Text>
+              </View>
+              <Text style={[txt(12, false, C.muted), { lineHeight: 18, marginBottom: 10 }]}>
+                {accessState.testingEnabled
+                  ? `You have used all ${accessState.testAttemptsMax} temporary testing attempts for full analytics. Upgrade to Premium for unlimited 7-day and 30-day analytics.`
+                  : 'Free access includes the latest 3 days of analytics. Upgrade to Premium for 7-day and 30-day analytics.'}
+              </Text>
+              {Boolean(onUpgradeToPremium) && (
+                <TouchableOpacity
+                  onPress={() => onUpgradeToPremium()}
+                  activeOpacity={0.85}
+                  style={{
+                    backgroundColor: C.blue,
+                    borderRadius: 10,
+                    paddingVertical: 10,
+                    paddingHorizontal: 14,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6
+                  }}
+                >
+                  <Ionicons name="sparkles" size={14} color="#FFFFFF" />
+                  <Text style={txt(12, true, '#FFFFFF')}>
+                    {t('upgradeToPremiumBtn', 'Upgrade to Premium')}
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={txt(12, true, C.ink)}>
+                  {`Free Analytics access: ${accessState.testAttemptsRemaining} of ${accessState.testAttemptsMax} openings remaining.`}
+                </Text>
+                <Text style={[txt(11, false, C.muted), { marginTop: 2 }]}>
+                  Showing latest 3 calendar days. Upgrade to Premium for unlimited 7-day & 30-day Analytics.
+                </Text>
+              </View>
+            </View>
+          )}
+        </View>
+      )}
 
       {/* =================================================================== */}
       {/* TAB 1: OVERVIEW — STUDY PROGRESS TREE HERO                          */}

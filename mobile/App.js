@@ -1038,7 +1038,42 @@ function MainApp() {
   const [profileOpen, setProfileOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [remindersOpen, setRemindersOpen] = useState(false);
-  const [analyticsRange, setAnalyticsRange] = useState('7');
+  const [analyticsRange, setAnalyticsRange] = useState('3');
+  const [analyticsAccess, setAnalyticsAccess] = useState({
+    isPremium: false,
+    freeDays: 3,
+    testingEnabled: true,
+    testAttemptsUsed: 0,
+    testAttemptsMax: 5,
+    testAttemptsRemaining: 5
+  });
+  const [analyticsSessionGranted, setAnalyticsSessionGranted] = useState(false);
+  const openingAnalyticsRef = useRef(false);
+  const isAnalyticsLocked = Boolean(
+    analyticsAccess && !analyticsAccess.isPremium && analyticsAccess.testAttemptsRemaining <= 0
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!token || !user?.id) return;
+    req('/analytics/access', 'GET', null, token)
+      .then((a) => {
+        if (!cancelled && a && typeof a === 'object') {
+          setAnalyticsAccess({
+            isPremium: Boolean(a.isPremium),
+            freeDays: Number(a.freeDays ?? 3),
+            testingEnabled: a.testingEnabled !== false,
+            testAttemptsUsed: Number(a.testAttemptsUsed ?? 0),
+            testAttemptsMax: Number(a.testAttemptsMax ?? 5),
+            testAttemptsRemaining: Math.max(0, Number(a.testAttemptsRemaining ?? 0))
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [token, user?.id, user?.subscriptionTier]);
   const [analyticsSubTab, setAnalyticsSubTab] = useState('Overview');
 
   // Planner State
@@ -1387,7 +1422,26 @@ function MainApp() {
     borderColor: C.border || C.line
   };
 
-  const handleTabChange = (nextTab, options = {}) => {
+  const showAnalyticsLockedUpgradePrompt = () => {
+    showAppDialog({
+      title: 'Analytics Limit Reached',
+      message: 'You have used all 5 free Analytics access attempts. Upgrade to Premium to unlock complete Analytics.',
+      icon: 'lock-closed-outline',
+      confirmText: 'Upgrade to Premium',
+      cancelText: 'Maybe Later',
+      onConfirm: () => {
+        closeAppDialog();
+        setProfileOpen(false);
+        setSettingsOpen(false);
+        setRemindersOpen(false);
+        setNotifOpen(false);
+        setSelectedOffer(null);
+        setTab('Premium');
+      }
+    });
+  };
+
+  const handleTabChange = async (nextTab, options = {}) => {
     if (deepZenSessionActive && nextTab !== 'Timer') {
       Alert.alert(
         'Deep Zen Active',
@@ -1403,6 +1457,68 @@ function MainApp() {
     if (!options?.preserveOffer) {
       setSelectedOffer(null);
     }
+
+    if (nextTab === 'Analytics') {
+      if (tab === 'Analytics' && analyticsSessionGranted) return;
+      if (openingAnalyticsRef.current) return;
+      openingAnalyticsRef.current = true;
+      try {
+        // 1. Always check authoritative backend access status BEFORE navigating or fetching Analytics data
+        const latestAccess = await req('/analytics/access', 'GET');
+        if (latestAccess && typeof latestAccess === 'object') {
+          const normalized = {
+            isPremium: Boolean(latestAccess.isPremium),
+            freeDays: Number(latestAccess.freeDays ?? 3),
+            testingEnabled: latestAccess.testingEnabled !== false,
+            testAttemptsUsed: Number(latestAccess.testAttemptsUsed ?? 0),
+            testAttemptsMax: Number(latestAccess.testAttemptsMax ?? 5),
+            testAttemptsRemaining: Math.max(0, Number(latestAccess.testAttemptsRemaining ?? 0))
+          };
+          setAnalyticsAccess(normalized);
+          if (!normalized.isPremium && normalized.testAttemptsRemaining <= 0) {
+            setAnalyticsSessionGranted(false);
+            showAnalyticsLockedUpgradePrompt();
+            return;
+          }
+        }
+
+        // 2. Only when authoritative check allows: consume 1 opening attempt & load Analytics
+        const res = await req('/analytics/open', 'POST', {});
+        if (res?.access) {
+          setAnalyticsAccess({
+            isPremium: Boolean(res.access.isPremium),
+            freeDays: Number(res.access.freeDays ?? 3),
+            testingEnabled: res.access.testingEnabled !== false,
+            testAttemptsUsed: Number(res.access.testAttemptsUsed ?? 0),
+            testAttemptsMax: Number(res.access.testAttemptsMax ?? 5),
+            testAttemptsRemaining: Math.max(0, Number(res.access.testAttemptsRemaining ?? 0))
+          });
+        }
+        if (res && typeof res === 'object') {
+          setAnalytics(res);
+        }
+        setAnalyticsSessionGranted(true);
+        setTab('Analytics');
+      } catch (err) {
+        setAnalyticsSessionGranted(false);
+        if (err?.code === 'PREMIUM_REQUIRED' || err?.status === 403) {
+          setAnalyticsAccess((prev) => ({
+            ...prev,
+            isPremium: false,
+            testAttemptsUsed: prev.testAttemptsMax,
+            testAttemptsRemaining: 0
+          }));
+          showAnalyticsLockedUpgradePrompt();
+        } else {
+          appAlert('Unable to Open Analytics', err?.message || 'Could not reach server. Please try again.');
+        }
+      } finally {
+        openingAnalyticsRef.current = false;
+      }
+      return;
+    }
+
+    setAnalyticsSessionGranted(false);
     setTab(nextTab);
   };
 
@@ -1548,6 +1664,16 @@ function MainApp() {
       setPlans(Array.isArray(p) ? p : []);
       setNotes(Array.isArray(n) ? n : []);
       setAnalytics(a && typeof a === 'object' ? a : {});
+      if (a?.access && typeof a.access === 'object') {
+        setAnalyticsAccess({
+          isPremium: Boolean(a.access.isPremium),
+          freeDays: Number(a.access.freeDays ?? 3),
+          testingEnabled: a.access.testingEnabled !== false,
+          testAttemptsUsed: Number(a.access.testAttemptsUsed ?? 0),
+          testAttemptsMax: Number(a.access.testAttemptsMax ?? 5),
+          testAttemptsRemaining: Math.max(0, Number(a.access.testAttemptsRemaining ?? 0))
+        });
+      }
       setTopicProgress(Array.isArray(tp) ? tp : []);
 
       if (prem && typeof prem === 'object') {
@@ -2770,9 +2896,11 @@ function MainApp() {
       {
         id: 'analytics',
         title: t('reports', 'Reports'),
-        subtitle: `${Math.floor(total / 60)}h ${t('logged', 'logged')}`,
-        icon: 'analytics-outline',
-        onPress: () => setTab('Analytics')
+        subtitle: isAnalyticsLocked
+          ? 'Locked • Upgrade to Premium'
+          : `${Math.floor(total / 60)}h ${t('logged', 'logged')}`,
+        icon: isAnalyticsLocked ? 'lock-closed-outline' : 'analytics-outline',
+        onPress: () => handleTabChange('Analytics')
       },
       {
         id: 'attendance',
@@ -3214,8 +3342,7 @@ function MainApp() {
         {/* Living Jungle Sanctuary Snapshot Pill */}
         <TouchableOpacity
           onPress={() => {
-            setTab('Analytics');
-            refresh();
+            handleTabChange('Analytics');
           }}
           style={{
             flexDirection: 'row',
@@ -4932,6 +5059,10 @@ function MainApp() {
         lang={lang}
         analyticsRange={analyticsRange}
         setAnalyticsRange={setAnalyticsRange}
+        analyticsAccess={analyticsAccess}
+        req={req}
+        user={user}
+        onUpgradeToPremium={() => handleTabChange('Premium')}
       />
     );
 
@@ -6028,6 +6159,8 @@ function MainApp() {
               theme={C}
               dailyGoalHours={dailyGoalHours}
               onUpdateDailyGoal={updateDailyGoalHours}
+              analyticsAccess={analyticsAccess}
+              onUpgradeToPremium={() => handleTabChange('Premium')}
               onBack={() => setSettingsOpen(false)}
               onSignOut={handleSignOut}
               onOpenReminders={() => {
@@ -6044,7 +6177,7 @@ function MainApp() {
                 setRemindersOpen(false);
                 setNotifOpen(false);
                 handleTabChange(targetTab);
-                refresh();
+                if (targetTab !== 'Analytics') refresh();
               }}
               req={req}
               lang={lang}
@@ -6197,8 +6330,10 @@ function MainApp() {
                 req={req}
                 lang={lang}
               />
-            ) : (
+            ) : tab === 'Analytics' && (analyticsAccess?.isPremium || analyticsSessionGranted) ? (
               <Analytics />
+            ) : (
+              <Dashboard />
             )}
           </ScrollView>
         )}
@@ -6779,8 +6914,8 @@ function MainApp() {
             sessions={sessions}
             plans={plans}
             onNavigateTab={(tName) => {
-              setTab(tName);
-              refresh();
+              handleTabChange(tName);
+              if (tName !== 'Analytics') refresh();
             }}
             onStartTimer={(subId, topicTitle) => {
               handleStartFocus(subId, topicTitle);
