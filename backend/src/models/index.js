@@ -10,6 +10,7 @@ const Payment = require('./Payment');
 const Subscription = require('./Subscription');
 const SubscriptionAuditLog = require('./SubscriptionAuditLog');
 const Otp = require('./Otp');
+const MitraUsage = require('./MitraUsage');
 
 module.exports = {
   User,
@@ -23,5 +24,6 @@ module.exports = {
   Payment,
   Subscription,
   SubscriptionAuditLog,
-  Otp
+  Otp,
+  MitraUsage
 };

@@ -12,6 +12,19 @@ const mongoose = require('mongoose');
 
 const { connectDB } = require('./db');
 const { processMitraMessage } = require('./mitraEngine');
+const {
+    isPersonalizedGuidanceRequest,
+    resolveMitraEntitlement,
+    checkPremiumRateLimit,
+    getUsageSnapshot,
+    reserveFreeMessageSlot,
+    releaseFreeMessageSlot,
+    recordGeneratedWords,
+    countWords,
+    truncateToWordLimit,
+    buildPersonalizedStudyContext,
+    generatePersonalizedGuidanceReply
+} = require('./services/mitraAccessService');
 const subscriptionResolver = require('./services/subscriptionResolver');
 
 const {
@@ -1714,71 +1727,290 @@ app.patch('/api/notifications/:id/read', auth(), async (req, res) => {
 });
 
 // -------------------------------------------------------------
-// Abhyas Mitra - Study Companion Chat Endpoint
+// Abhyas Mitra - Study Companion Access Control & Chat Endpoints
 // -------------------------------------------------------------
 
-app.post('/api/mitra/chat', async (req, res) => {
-    try {
-        // Optional auth: parse user if token provided, but allow non-logged-in access too
-        let authenticatedUser = null;
-        try {
-            const t = (req.headers.authorization || '').replace(/^Bearer /, '');
-            if (t) authenticatedUser = jwt.verify(t, secret);
-        } catch { }
+function getPremiumRequiredPayload(lang = 'en') {
+    const localized =
+        lang === 'mr'
+            ? 'वैयक्तिक AI अभ्यास मार्गदर्शन फक्त Premium सदस्यांसाठी उपलब्ध आहे.'
+            : lang === 'hi'
+            ? 'व्यक्तिगत AI अध्ययन मार्गदर्शन केवल Premium उपयोगकर्ताओं के लिए उपलब्ध है।'
+            : 'Personalized AI Study Guidance is available with Premium.';
+    return {
+        ok: false,
+        error: localized,
+        message: localized,
+        code: 'PREMIUM_REQUIRED',
+        upgradeRequired: true,
+        tier: 'free'
+    };
+}
 
+function getLimitReachedPayload(usage, lang = 'en') {
+    const isWords = usage?.limitType === 'words';
+    const localized =
+        lang === 'mr'
+            ? isWords
+                ? 'तुमची आजची ५०० शब्दांची मोफत AI मर्यादा पूर्ण झाली आहे. मर्यादा उद्या मध्यरात्री (IST) रिसेट होईल.'
+                : 'तुमची आजची १० मेसेजची मोफत AI मर्यादा पूर्ण झाली आहे. मर्यादा उद्या मध्यरात्री (IST) रिसेट होईल.'
+            : lang === 'hi'
+            ? isWords
+                ? 'आपकी आज की 500 शब्दों की निःशुल्क AI सीमा समाप्त हो गई है। यह कल मध्यरात्रि (IST) पर रीसेट होगी।'
+                : 'आपकी आज की 10 संदेशों की निःशुल्क AI सीमा समाप्त हो गई है। यह कल मध्यरात्रि (IST) पर रीसेट होगी।'
+            : isWords
+            ? 'You have reached your Free Plan daily limit of 500 AI-generated words. Your limit resets at midnight IST.'
+            : 'You have reached your Free Plan daily limit of 10 AI messages. Your limit resets at midnight IST.';
+
+    return {
+        ok: false,
+        error: localized,
+        message: localized,
+        code: 'LIMIT_REACHED',
+        limitType: usage?.limitType || 'messages',
+        upgradeRequired: true,
+        resetAt: usage?.resetAt || null,
+        usage
+    };
+}
+
+async function fetchUserStudyData(userId) {
+    const [sessions, plans, topicProgress, subjects] = await Promise.all([
+        withDb(
+            () => Session.find({ userId }).lean(),
+            () => (readJsonDb().sessions || []).filter(s => s.userId === userId)
+        ),
+        withDb(
+            () => Plan.find({ userId }).lean(),
+            () => (readJsonDb().plans || []).filter(p => p.userId === userId)
+        ),
+        withDb(
+            () => TopicProgress.find({ userId }).lean(),
+            () => (readJsonDb().topicProgress || []).filter(tp => tp.userId === userId)
+        ),
+        withDb(
+            () => Subject.find({ $or: [{ userId }, { userId: { $exists: false } }, { userId: '' }] }).lean(),
+            () => (readJsonDb().subjects || []).filter(sub => !sub.userId || sub.userId === userId)
+        )
+    ]);
+
+    return {
+        sessions: (sessions || []).map(cleanDoc),
+        plans: (plans || []).map(cleanDoc),
+        topicProgress: (topicProgress || []).map(cleanDoc),
+        subjects: (subjects || []).map(cleanDoc)
+    };
+}
+
+/**
+ * GET /api/mitra/usage
+ * Authoritative Free vs Premium status and IST daily quota for the authenticated user.
+ */
+app.get('/api/mitra/usage', auth(), async (req, res) => {
+    try {
+        const entitlement = await resolveMitraEntitlement(req.user);
+        const usage = await getUsageSnapshot({
+            userId: req.user.id,
+            isPremium: entitlement.isPremium
+        });
+
+        return res.json({
+            ok: true,
+            ...usage,
+            subscriptionStatus: entitlement.subscriptionStatus,
+            expiryDate: entitlement.expiryDate,
+            planName: entitlement.planName || ''
+        });
+    } catch (err) {
+        console.error('[Abhyas Mitra] Usage check error:', err.message);
+        return res.status(500).json({ error: 'Failed to load Abhyas Mitra usage status.' });
+    }
+});
+
+/**
+ * POST /api/mitra/guidance
+ * Dedicated Premium-only endpoint for Personalized AI Study Guidance
+ * based strictly on the authenticated user's verified study records.
+ */
+app.post('/api/mitra/guidance', auth(), async (req, res) => {
+    try {
+        const { lang = 'en', message = '' } = req.body || {};
+        const entitlement = await resolveMitraEntitlement(req.user);
+
+        if (!entitlement.isPremium) {
+            return res.status(403).json(getPremiumRequiredPayload(lang));
+        }
+
+        const rate = checkPremiumRateLimit(req.user.id);
+        if (!rate.allowed) {
+            return res.status(429).json({
+                ok: false,
+                code: 'RATE_LIMITED',
+                error: `Too many requests. Please wait ${rate.retryAfterSeconds} seconds and try again.`,
+                retryAfterSeconds: rate.retryAfterSeconds
+            });
+        }
+
+        const userDoc = await withDb(
+            () => User.findOne({ id: req.user.id }, 'name email').lean(),
+            () => (readJsonDb().users || []).find(u => u.id === req.user.id)
+        );
+        const rawName = userDoc?.name || req.user.name || '';
+        const firstName = rawName ? rawName.split(' ')[0] : (lang === 'mr' ? 'अभ्यासक' : lang === 'hi' ? 'साथी' : 'Aspirant');
+
+        const rawData = await fetchUserStudyData(req.user.id);
+        const studyData = buildPersonalizedStudyContext(rawData);
+        const guidance = generatePersonalizedGuidanceReply({
+            lang,
+            userName: firstName,
+            studyData,
+            message
+        });
+
+        const usage = await getUsageSnapshot({ userId: req.user.id, isPremium: true });
+
+        return res.json({
+            ok: true,
+            reply: guidance.text,
+            action: guidance.action || 'view_progress',
+            suggestedActionLabel: guidance.suggestedActionLabel || null,
+            studySummary: {
+                totalHours: studyData.totalHours,
+                totalSessions: studyData.totalSessions,
+                todayFormatted: studyData.todayFormatted,
+                weekFormatted: studyData.weekFormatted,
+                activeDaysLast7: studyData.activeDaysLast7,
+                consistencyPercent7: studyData.consistencyPercent7,
+                completedTopicsCount: studyData.completedTopicsCount,
+                pendingTopicsCount: studyData.pendingTopicsCount,
+                weakSubjects: studyData.weakSubjects
+            },
+            usage,
+            timestamp: new Date().toISOString()
+        });
+    } catch (err) {
+        console.error('[Abhyas Mitra] Personalized guidance error:', err.message);
+        return res.status(500).json({ error: 'Failed to generate personalized study guidance.' });
+    }
+});
+
+/**
+ * POST /api/mitra/chat
+ * Authenticated AI chat with backend-enforced Free (10 msgs / 500 words IST) vs Premium access control.
+ */
+app.post('/api/mitra/chat', auth(), async (req, res) => {
+    let reserved = null;
+    try {
         const { message, lang = 'en', geminiKey: bodyGeminiKey } = req.body || {};
         if (!message || !String(message).trim()) {
             return res.status(400).json({ error: 'Message is required' });
         }
 
-        const geminiKey = bodyGeminiKey || req.headers['x-gemini-key'] || process.env.GEMINI_API_KEY;
+        const cleanMessage = String(message).trim();
+        const entitlement = await resolveMitraEntitlement(req.user);
 
-        // Fetch student's real study data to give personalized context if logged in
-        let sessions = [];
-        let plans = [];
-        let topicProgress = [];
-
-        if (authenticatedUser && authenticatedUser.id) {
-            [sessions, plans, topicProgress] = await Promise.all([
-                withDb(
-                    () => Session.find({ userId: authenticatedUser.id }).lean(),
-                    () => (readJsonDb().sessions || []).filter(s => s.userId === authenticatedUser.id)
-                ),
-                withDb(
-                    () => Plan.find({ userId: authenticatedUser.id }).lean(),
-                    () => (readJsonDb().plans || []).filter(p => p.userId === authenticatedUser.id)
-                ),
-                withDb(
-                    () => TopicProgress.find({ userId: authenticatedUser.id }).lean(),
-                    () => (readJsonDb().topicProgress || []).filter(tp => tp.userId === authenticatedUser.id)
-                )
-            ]);
+        // Enforce personalized guidance lock for Free / expired users
+        if (!entitlement.isPremium && isPersonalizedGuidanceRequest(cleanMessage)) {
+            const usage = await getUsageSnapshot({ userId: req.user.id, isPremium: false });
+            return res.status(403).json({
+                ...getPremiumRequiredPayload(lang),
+                usage
+            });
         }
 
-        const reply = await processMitraMessage({
-            message,
-            lang,
-            user: authenticatedUser,
-            geminiKey,
-            sessions: (sessions || []).map(cleanDoc),
-            plans: (plans || []).map(cleanDoc),
-            topicProgress: (topicProgress || []).map(cleanDoc)
-        });
+        // Enforce daily IST message & word quotas atomically for Free users
+        if (!entitlement.isPremium) {
+            const slot = await reserveFreeMessageSlot(req.user.id);
+            if (!slot.allowed) {
+                return res.status(429).json(getLimitReachedPayload(slot.usage, lang));
+            }
+            reserved = slot;
+        } else {
+            // Reasonable per-minute provider safeguard for Premium/Admin users
+            const rate = checkPremiumRateLimit(req.user.id);
+            if (!rate.allowed) {
+                return res.status(429).json({
+                    ok: false,
+                    code: 'RATE_LIMITED',
+                    error: `Too many requests. Please wait ${rate.retryAfterSeconds} seconds and try again.`,
+                    retryAfterSeconds: rate.retryAfterSeconds
+                });
+            }
+        }
 
-        res.json({
+        const geminiKey = bodyGeminiKey || req.headers['x-gemini-key'] || process.env.GEMINI_API_KEY;
+
+        // Premium/Admin users receive real verified study data context.
+        // Free users NEVER receive personal study sessions, plans, or topic progress.
+        let reply = null;
+        if (entitlement.isPremium) {
+            const rawData = await fetchUserStudyData(req.user.id);
+            if (isPersonalizedGuidanceRequest(cleanMessage)) {
+                const studyData = buildPersonalizedStudyContext(rawData);
+                const firstName = req.user.name ? String(req.user.name).split(' ')[0] : 'Aspirant';
+                reply = generatePersonalizedGuidanceReply({
+                    lang,
+                    userName: firstName,
+                    studyData,
+                    message: cleanMessage
+                });
+            } else {
+                reply = await processMitraMessage({
+                    message: cleanMessage,
+                    lang,
+                    user: req.user,
+                    geminiKey,
+                    sessions: rawData.sessions,
+                    plans: rawData.plans,
+                    topicProgress: rawData.topicProgress
+                });
+            }
+        } else {
+            reply = await processMitraMessage({
+                message: cleanMessage,
+                lang,
+                user: { id: req.user.id, name: req.user.name },
+                geminiKey,
+                sessions: [],
+                plans: [],
+                topicProgress: []
+            });
+        }
+
+        let finalReplyText = String(reply?.text || reply?.reply || '').trim();
+        let updatedUsage = null;
+
+        if (!entitlement.isPremium && reserved) {
+            const remainingWords = Math.max(0, reserved.wordsRemainingBeforeReply);
+            const rawWordCount = countWords(finalReplyText);
+            if (rawWordCount > remainingWords) {
+                finalReplyText = truncateToWordLimit(finalReplyText, remainingWords);
+            }
+            const actualWords = countWords(finalReplyText);
+            updatedUsage = await recordGeneratedWords(req.user.id, reserved.date, actualWords);
+            reserved = null; // Successfully committed
+        } else {
+            updatedUsage = await getUsageSnapshot({ userId: req.user.id, isPremium: true });
+        }
+
+        return res.json({
             ok: true,
-            reply: reply.text,
-            action: reply.action || null,
-            suggestedActionLabel: reply.suggestedActionLabel || null,
-            helpline: reply.helpline || null,
-            quizAnswer: reply.quizAnswer || null,
-            explanation: reply.explanation || null,
-            quickReplies: reply.quickReplies || null,
+            reply: finalReplyText,
+            action: reply?.action || null,
+            suggestedActionLabel: reply?.suggestedActionLabel || null,
+            helpline: reply?.helpline || null,
+            quizAnswer: reply?.quizAnswer || null,
+            explanation: reply?.explanation || null,
+            quickReplies: reply?.quickReplies || null,
+            usage: updatedUsage,
             timestamp: new Date().toISOString()
         });
     } catch (err) {
+        if (reserved) {
+            await releaseFreeMessageSlot(req.user.id, reserved.date);
+        }
         console.error('[Abhyas Mitra] Error processing message:', err);
-        res.status(500).json({ error: 'Abhyas Mitra is momentarily unavailable. Please try again.' });
+        return res.status(500).json({ error: 'Abhyas Mitra is momentarily unavailable. Please try again.' });
     }
 });
 
@@ -2269,71 +2501,7 @@ app.get('/api/analytics', auth(), async (req, res) => {
     }
 });
 
-// -------------------------------------------------------------
-// Abhyas Mitra AI Companion Route
-// -------------------------------------------------------------
-app.post('/api/mitra/chat', async (req, res) => {
-    try {
-        let userContext = null;
-        let sessions = [];
-        let plans = [];
-        let topicProgress = [];
-
-        const authHeader = req.headers.authorization || '';
-        const tokenStr = authHeader.replace(/^Bearer /i, '').trim();
-        if (tokenStr) {
-            try {
-                const decoded = jwt.verify(tokenStr, secret);
-                userContext = await withDb(
-                    () => User.findOne({ id: decoded.id }, '-passwordHash').lean(),
-                    () => (readJsonDb().users || []).find(u => u.id === decoded.id)
-                );
-                if (userContext) {
-                    const uid = userContext.id;
-                    const loaded = await withDb(
-                        async () => Promise.all([
-                            Session.find({ userId: uid }).lean(),
-                            Plan.find({ userId: uid }).lean(),
-                            TopicProgress.find({ userId: uid }).lean()
-                        ]),
-                        () => {
-                            const db = readJsonDb();
-                            return [
-                                (db.sessions || []).filter(s => s.userId === uid),
-                                (db.plans || []).filter(p => p.userId === uid),
-                                (db.topicProgress || []).filter(tp => tp.userId === uid)
-                            ];
-                        }
-                    );
-                    [sessions, plans, topicProgress] = loaded;
-                }
-            } catch { }
-        }
-
-        const { message = '', lang = 'en', geminiKey = null, stats = {} } = req.body || {};
-        if (typeof message !== 'string' || !message.trim()) {
-            return res.status(400).json({ error: 'Message is required' });
-        }
-
-        const result = await processMitraMessage({
-            message: message.trim(),
-            lang,
-            user: userContext,
-            geminiKey,
-            sessions: sessions.length ? sessions : (Array.isArray(stats?.sessions) ? stats.sessions : []),
-            plans: plans.length ? plans : (Array.isArray(stats?.plans) ? stats.plans : []),
-            topicProgress: topicProgress.length ? topicProgress : (Array.isArray(stats?.topicProgress) ? stats.topicProgress : [])
-        });
-
-        return res.json({
-            ...result,
-            reply: result?.text || result?.reply || ''
-        });
-    } catch (err) {
-        console.error('[Mitra Chat Error]', err.message);
-        return res.status(500).json({ error: 'Failed to generate Abhyas Mitra reply' });
-    }
-});
+// Duplicate shadowed /api/mitra/chat route removed — see authoritative route above.
 
 
 // -------------------------------------------------------------

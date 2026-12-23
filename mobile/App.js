@@ -6379,6 +6379,9 @@ function MainApp() {
             onStartTimer={(subId, topicTitle) => {
               handleStartFocus(subId, topicTitle);
             }}
+            onOpenUpgrade={() => {
+              handleTabChange('Premium');
+            }}
           />
         )}
 

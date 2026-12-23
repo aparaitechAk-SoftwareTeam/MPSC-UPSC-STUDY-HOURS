@@ -243,7 +243,8 @@ export default function AbhyasMitra({
   sessions = [],
   plans = [],
   onNavigateTab,
-  onStartTimer
+  onStartTimer,
+  onOpenUpgrade
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const [activeLang, setActiveLang] = useState(currentLang || 'en');
@@ -270,6 +271,158 @@ export default function AbhyasMitra({
   const [geminiApiKey, setGeminiApiKey] = useState('');
   const [tempGeminiKey, setTempGeminiKey] = useState('');
   const [showApiKeyInput, setShowApiKeyInput] = useState(false);
+
+  // Authoritative Free vs Premium usage state from backend (/api/mitra/usage)
+  const [mitraUsage, setMitraUsage] = useState(null);
+  const [loadingUsage, setLoadingUsage] = useState(false);
+  const [showPremiumLockCard, setShowPremiumLockCard] = useState(false);
+  const [premiumLockMessage, setPremiumLockMessage] = useState('');
+  const usageFetchInFlightRef = useRef(false);
+
+  const isMitraPremium = mitraUsage?.tier === 'premium';
+  const isFreeLimitReached = Boolean(
+    mitraUsage &&
+    mitraUsage.tier === 'free' &&
+    (mitraUsage.limitReached ||
+      (mitraUsage.messagesRemaining !== null && mitraUsage.messagesRemaining <= 0) ||
+      (mitraUsage.wordsRemaining !== null && mitraUsage.wordsRemaining <= 0))
+  );
+
+  const formatIstResetTime = (iso) => {
+    try {
+      const d = iso ? new Date(iso) : new Date();
+      return d.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: 'numeric',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true
+      }) + ' IST';
+    } catch {
+      return '12:00 AM IST';
+    }
+  };
+
+  const fetchMitraUsage = async () => {
+    if (!token || usageFetchInFlightRef.current) return;
+    usageFetchInFlightRef.current = true;
+    setLoadingUsage(true);
+    try {
+      const res = await smartApiFetch('/mitra/usage', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`
+        }
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && (data.tier === 'free' || data.tier === 'premium')) {
+          setMitraUsage(data);
+        }
+      }
+    } catch (e) {
+      // Keep previous usage state on transient failure
+    } finally {
+      usageFetchInFlightRef.current = false;
+      setLoadingUsage(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen && token) {
+      fetchMitraUsage();
+    }
+  }, [isOpen, token]);
+
+  const handleOpenUpgradeScreen = () => {
+    stopVoice();
+    stopListening();
+    setShowPremiumLockCard(false);
+    setIsOpen(false);
+    if (onOpenUpgrade) {
+      onOpenUpgrade();
+    } else if (onNavigateTab) {
+      onNavigateTab('Premium');
+    }
+  };
+
+  const handleRequestPersonalizedGuidance = async () => {
+    stopVoice();
+    stopListening();
+    if (!isMitraPremium) {
+      setPremiumLockMessage('Personalized AI Study Guidance is available with Premium.');
+      setShowPremiumLockCard(true);
+      return;
+    }
+    if (loading) return;
+    setShowMoodBanner(false);
+    setShowPremiumLockCard(false);
+    const promptLabel =
+      activeLang === 'mr'
+        ? '⭐ माझे वैयक्तिक AI अभ्यास विश्लेषण व शिफारशी'
+        : activeLang === 'hi'
+        ? '⭐ मेरा व्यक्तिगत AI अध्ययन विश्लेषण और सुझाव'
+        : '⭐ Personalized AI Study Guidance';
+
+    setMessages(prev => [
+      ...prev,
+      {
+        id: 'u_guid_' + Date.now(),
+        sender: 'user',
+        text: promptLabel,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      }
+    ]);
+    setLoading(true);
+    try {
+      const res = await smartApiFetch('/mitra/guidance', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        body: JSON.stringify({ lang: activeLang })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (data?.usage) setMitraUsage(data.usage);
+
+      if (res.status === 403 && data?.code === 'PREMIUM_REQUIRED') {
+        setPremiumLockMessage(data.message || 'Personalized AI Study Guidance is available with Premium.');
+        setShowPremiumLockCard(true);
+        return;
+      }
+
+      if (!res.ok || !data?.reply) {
+        Alert.alert(
+          'Abhyas Mitra',
+          data?.error || 'Could not generate personalized study guidance right now.'
+        );
+        return;
+      }
+
+      const newMsgId = 'm_guid_' + Date.now();
+      setMessages(prev => [
+        ...prev,
+        {
+          id: newMsgId,
+          sender: 'mitra',
+          text: data.reply,
+          action: data.action || 'view_progress',
+          suggestedActionLabel: data.suggestedActionLabel || null,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        }
+      ]);
+      if (autoReadAloud) {
+        setTimeout(() => speakText(data.reply, newMsgId), 250);
+      }
+    } catch (e) {
+      Alert.alert('Connection Error', 'Unable to reach server for personalized study guidance.');
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     AsyncStorage.getItem('@abhyas_mitra_gemini_key').then(val => {
@@ -640,6 +793,11 @@ export default function AbhyasMitra({
     const textToSend = customText || inputText;
     if (!textToSend || !textToSend.trim() || loading) return;
 
+    if (isFreeLimitReached) {
+      setShowPremiumLockCard(false);
+      return;
+    }
+
     const userMsg = {
       id: 'u_' + Date.now(),
       sender: 'user',
@@ -666,6 +824,76 @@ export default function AbhyasMitra({
       });
 
       const data = await res.json().catch(() => ({}));
+      if (data?.usage) {
+        setMitraUsage(data.usage);
+      }
+
+      // Backend denied personalized guidance for Free / expired user — do NOT fall back offline
+      if (res.status === 403 && data?.code === 'PREMIUM_REQUIRED') {
+        const lockMsg = data.message || 'Personalized AI Study Guidance is available with Premium.';
+        setPremiumLockMessage(lockMsg);
+        setShowPremiumLockCard(true);
+        setMessages(prev => [
+          ...prev,
+          {
+            id: 'm_lock_' + Date.now(),
+            sender: 'mitra',
+            text: `🔒 ${lockMsg}`,
+            action: 'upgrade_premium',
+            suggestedActionLabel:
+              activeLang === 'mr'
+                ? '⭐ Premium मध्ये अपग्रेड करा'
+                : activeLang === 'hi'
+                ? '⭐ Premium में अपग्रेड करें'
+                : '⭐ Upgrade to Premium',
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }
+        ]);
+        return;
+      }
+
+      // Backend enforced Free daily limit or Premium rate limit — do NOT fall back offline
+      if (res.status === 429) {
+        const limitMsg =
+          data?.message ||
+          data?.error ||
+          'Daily Free limit reached. Your limit resets at midnight IST.';
+        setMessages(prev => [
+          ...prev,
+          {
+            id: 'm_limit_' + Date.now(),
+            sender: 'mitra',
+            text: `⏳ ${limitMsg}`,
+            ...(data?.upgradeRequired
+              ? {
+                  action: 'upgrade_premium',
+                  suggestedActionLabel:
+                    activeLang === 'mr'
+                      ? '⭐ Premium मध्ये अपग्रेड करा'
+                      : activeLang === 'hi'
+                      ? '⭐ Premium में अपग्रेड करें'
+                      : '⭐ Upgrade to Premium'
+                }
+              : {}),
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }
+        ]);
+        return;
+      }
+
+      if (res.status === 401) {
+        setMessages(prev => [
+          ...prev,
+          {
+            id: 'm_auth_' + Date.now(),
+            sender: 'mitra',
+            text: 'Please sign in to use Abhyas Mitra.',
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }
+        ]);
+        return;
+      }
+
       if (data && data.reply) {
         const newMsgId = 'm_' + Date.now();
         setMessages(prev => [
@@ -690,8 +918,13 @@ export default function AbhyasMitra({
         throw new Error('No reply');
       }
     } catch (err) {
-      // Offline fallback: Generates empathetic local response if backend is offline
-      const fallbackReply = generateClientFallback(userMsg.text, activeLang, sessions, plans);
+      // Offline fallback: Never expose personal study data for non-Premium users
+      const fallbackReply = generateClientFallback(
+        userMsg.text,
+        activeLang,
+        isMitraPremium ? sessions : [],
+        isMitraPremium ? plans : []
+      );
       const newMsgId = 'm_fallback_' + Date.now();
       setMessages(prev => [
         ...prev,
@@ -717,6 +950,10 @@ export default function AbhyasMitra({
 
   const handleAction = (action) => {
     stopVoice();
+    if (action === 'upgrade_premium') {
+      handleOpenUpgradeScreen();
+      return;
+    }
     if (action === 'emergency_support') {
       Linking.openURL('tel:14416').catch(() => {
         Linking.openURL('tel:112');
@@ -860,6 +1097,90 @@ export default function AbhyasMitra({
                 </TouchableOpacity>
               </View>
             </View>
+
+            {/* Compact Plan Quota & Personalized Guidance Strip */}
+            {token && (
+              <View
+                style={[
+                  styles.mitraPlanStrip,
+                  {
+                    backgroundColor: chatbotDark ? '#15222C' : '#F1F6F8',
+                    borderBottomColor: colors.headerBorder
+                  }
+                ]}
+              >
+                {isMitraPremium ? (
+                  <>
+                    <View style={styles.premiumPlanBadge}>
+                      <Ionicons name="star" size={11} color="#FFFFFF" />
+                      <Text style={styles.premiumPlanBadgeText}>
+                        {activeLang === 'mr' ? 'Premium' : activeLang === 'hi' ? 'Premium' : 'Premium'}
+                      </Text>
+                    </View>
+                    <TouchableOpacity
+                      onPress={handleRequestPersonalizedGuidance}
+                      disabled={loading}
+                      style={[
+                        styles.guidanceActionPill,
+                        { backgroundColor: '#059669' }
+                      ]}
+                      activeOpacity={0.85}
+                    >
+                      <Ionicons name="analytics-outline" size={12} color="#FFFFFF" />
+                      <Text style={styles.guidanceActionPillText}>
+                        {activeLang === 'mr'
+                          ? 'वैयक्तिक अभ्यास मार्गदर्शन'
+                          : activeLang === 'hi'
+                          ? 'व्यक्तिगत अध्ययन मार्गदर्शन'
+                          : 'Personalized Guidance'}
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                ) : (
+                  <>
+                    <View style={styles.freePlanMetaRow}>
+                      <View
+                        style={[
+                          styles.freePlanBadge,
+                          {
+                            backgroundColor: chatbotDark ? '#243442' : '#E2E8F0',
+                            borderColor: chatbotDark ? '#3B5062' : '#CBD5E1'
+                          }
+                        ]}
+                      >
+                        <Text style={[styles.freePlanBadgeText, { color: colors.titleText }]}>
+                          Free Plan
+                        </Text>
+                      </View>
+                      {mitraUsage && mitraUsage.tier === 'free' ? (
+                        <Text style={[styles.freeQuotaText, { color: isFreeLimitReached ? '#DC2626' : colors.muted }]} numberOfLines={1}>
+                          {`${mitraUsage.messagesRemaining}/${mitraUsage.messageLimit} msgs • ${mitraUsage.wordsRemaining}/${mitraUsage.wordLimit} words`}
+                        </Text>
+                      ) : loadingUsage ? (
+                        <ActivityIndicator size="small" color={colors.muted} />
+                      ) : null}
+                    </View>
+
+                    <TouchableOpacity
+                      onPress={handleRequestPersonalizedGuidance}
+                      style={[
+                        styles.guidanceLockedPill,
+                        {
+                          backgroundColor: chatbotDark ? '#2A2312' : '#FEF3C7',
+                          borderColor: chatbotDark ? '#92400E' : '#FCD34D'
+                        }
+                      ]}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="lock-closed" size={11} color="#B45309" />
+                      <Text style={styles.guidanceLockedPillText}>
+                        {activeLang === 'mr' ? 'मार्गदर्शन' : activeLang === 'hi' ? 'मार्गदर्शन' : 'Guidance'}
+                      </Text>
+                    </TouchableOpacity>
+                  </>
+                )}
+              </View>
+            )}
 
             {/* Active Voice Playback Floating Bar */}
             {Boolean(isSpeakingId) && (
@@ -1063,6 +1384,18 @@ export default function AbhyasMitra({
                         </TouchableOpacity>
                       )}
 
+                      {msg.action === 'upgrade_premium' && (
+                        <TouchableOpacity
+                          onPress={() => handleAction('upgrade_premium')}
+                          style={[styles.actionBtn, { backgroundColor: '#D97706' }]}
+                        >
+                          <Ionicons name="star" size={15} color="#ffffff" />
+                          <Text style={styles.actionBtnText}>
+                            {msg.suggestedActionLabel || 'Upgrade to Premium'}
+                          </Text>
+                        </TouchableOpacity>
+                      )}
+
                       {msg.action === 'relax_exercise' && (
                         <TouchableOpacity
                           onPress={() => handleAction('relax_exercise')}
@@ -1206,7 +1539,81 @@ export default function AbhyasMitra({
 
             {/* Bottom Input Area: Compact & Space-Efficient */}
             <View style={[styles.inputBar, { backgroundColor: colors.screenBg, borderTopColor: colors.border }]}>
-              <View style={[styles.inputPill, { backgroundColor: colors.inputBg, borderColor: colors.inputBorder }]}>
+              {/* Premium Lock Card for Free Users */}
+              {showPremiumLockCard && !isMitraPremium && (
+                <View
+                  style={[
+                    styles.mitraNoticeCard,
+                    {
+                      backgroundColor: chatbotDark ? '#2A2210' : '#FFFBEB',
+                      borderColor: chatbotDark ? '#92400E' : '#FCD34D'
+                    }
+                  ]}
+                >
+                  <View style={styles.mitraNoticeRow}>
+                    <Ionicons name="lock-closed" size={16} color="#B45309" />
+                    <Text style={[styles.mitraNoticeText, { color: chatbotDark ? '#FDE68A' : '#78350F' }]}>
+                      {premiumLockMessage || 'Personalized AI Study Guidance is available with Premium.'}
+                    </Text>
+                    <TouchableOpacity onPress={() => setShowPremiumLockCard(false)} hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
+                      <Ionicons name="close" size={15} color={chatbotDark ? '#FDE68A' : '#92400E'} />
+                    </TouchableOpacity>
+                  </View>
+                  <TouchableOpacity
+                    onPress={handleOpenUpgradeScreen}
+                    style={styles.mitraUpgradeBtn}
+                    activeOpacity={0.85}
+                  >
+                    <Ionicons name="star" size={13} color="#FFFFFF" />
+                    <Text style={styles.mitraUpgradeBtnText}>
+                      {activeLang === 'mr' ? 'Premium मध्ये अपग्रेड करा' : activeLang === 'hi' ? 'Premium में अपग्रेड करें' : 'Upgrade to Premium'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {/* Free Daily Limit Reached Banner */}
+              {isFreeLimitReached && (
+                <View
+                  style={[
+                    styles.mitraNoticeCard,
+                    {
+                      backgroundColor: chatbotDark ? '#2D1719' : '#FEF2F2',
+                      borderColor: chatbotDark ? '#7F1D1D' : '#FCA5A5'
+                    }
+                  ]}
+                >
+                  <View style={styles.mitraNoticeRow}>
+                    <Ionicons name="time-outline" size={16} color="#DC2626" />
+                    <Text style={[styles.mitraNoticeText, { color: chatbotDark ? '#FECACA' : '#991B1B' }]}>
+                      {mitraUsage?.limitType === 'words'
+                        ? `Daily Free limit reached (500 words/day). Resets at ${formatIstResetTime(mitraUsage?.resetAt)}.`
+                        : `Daily Free limit reached (10 messages/day). Resets at ${formatIstResetTime(mitraUsage?.resetAt)}.`}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={handleOpenUpgradeScreen}
+                    style={[styles.mitraUpgradeBtn, { backgroundColor: '#DC2626' }]}
+                    activeOpacity={0.85}
+                  >
+                    <Ionicons name="star" size={13} color="#FFFFFF" />
+                    <Text style={styles.mitraUpgradeBtnText}>
+                      {activeLang === 'mr' ? 'Premium मध्ये अपग्रेड करा' : activeLang === 'hi' ? 'Premium में अपग्रेड करें' : 'Upgrade to Premium'}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              <View
+                style={[
+                  styles.inputPill,
+                  {
+                    backgroundColor: colors.inputBg,
+                    borderColor: colors.inputBorder,
+                    opacity: isFreeLimitReached ? 0.6 : 1
+                  }
+                ]}
+              >
                 {/* Feature Launcher Button */}
                 <TouchableOpacity
                   onPress={() => setShowFeaturesBar(!showFeaturesBar)}
@@ -1226,6 +1633,7 @@ export default function AbhyasMitra({
                 {/* Microphone Voice Input Button (Larger 34px with Pulsing Indicator) */}
                 <TouchableOpacity
                   onPress={toggleListening}
+                  disabled={isFreeLimitReached}
                   style={[
                     styles.micButton,
                     isListening && { backgroundColor: '#DC2626' }
@@ -1235,14 +1643,15 @@ export default function AbhyasMitra({
                   <Ionicons
                     name={isListening ? 'mic' : 'mic-outline'}
                     size={18}
-                    color={isListening ? '#FFFFFF' : '#2563EB'}
+                    color={isListening ? '#FFFFFF' : (isFreeLimitReached ? '#94A3B8' : '#2563EB')}
                   />
                 </TouchableOpacity>
 
                 <TextInput
                   value={inputText}
                   onChangeText={setInputText}
-                  placeholder={t.placeholder}
+                  editable={!isFreeLimitReached}
+                  placeholder={isFreeLimitReached ? 'Daily Free limit reached — resets at midnight IST' : t.placeholder}
                   placeholderTextColor={chatbotDark ? '#64748B' : '#94A3B8'}
                   style={[styles.textInput, { color: colors.inputText }]}
                   multiline={Platform.OS !== 'web'}
@@ -1259,12 +1668,12 @@ export default function AbhyasMitra({
                 {/* Send Button */}
                 <TouchableOpacity
                   onPress={() => sendMessage()}
-                  disabled={!inputText.trim() || loading}
+                  disabled={!inputText.trim() || loading || isFreeLimitReached}
                   style={[
                     styles.sendIconButton,
                     {
-                      backgroundColor: inputText.trim() && !loading ? '#2563EB' : (chatbotDark ? '#1E293B' : '#CBD5E1'),
-                      opacity: inputText.trim() && !loading ? 1 : 0.5
+                      backgroundColor: inputText.trim() && !loading && !isFreeLimitReached ? '#2563EB' : (chatbotDark ? '#1E293B' : '#CBD5E1'),
+                      opacity: inputText.trim() && !loading && !isFreeLimitReached ? 1 : 0.5
                     }
                   ]}
                 >
@@ -2948,6 +3357,112 @@ const styles = StyleSheet.create({
   emptyStartChatBtnText: {
     color: '#FFFFFF',
     fontSize: 13,
+    fontWeight: '700'
+  },
+  mitraPlanStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    gap: 8
+  },
+  freePlanMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+    minWidth: 0
+  },
+  freePlanBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 10,
+    borderWidth: 1
+  },
+  freePlanBadgeText: {
+    fontSize: 10,
+    fontWeight: '700'
+  },
+  freeQuotaText: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    flexShrink: 1
+  },
+  premiumPlanBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#D97706',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 12
+  },
+  premiumPlanBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800'
+  },
+  guidanceActionPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12
+  },
+  guidanceActionPillText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700'
+  },
+  guidanceLockedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 12,
+    borderWidth: 1
+  },
+  guidanceLockedPillText: {
+    color: '#B45309',
+    fontSize: 10.5,
+    fontWeight: '700'
+  },
+  mitraNoticeCard: {
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginBottom: 8,
+    gap: 6
+  },
+  mitraNoticeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6
+  },
+  mitraNoticeText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '600',
+    lineHeight: 16
+  },
+  mitraUpgradeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    backgroundColor: '#D97706',
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 10
+  },
+  mitraUpgradeBtnText: {
+    color: '#FFFFFF',
+    fontSize: 12,
     fontWeight: '700'
   }
 });
