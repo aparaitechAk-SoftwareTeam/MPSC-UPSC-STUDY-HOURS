@@ -11,7 +11,7 @@
     },
     "android": {
       "package": "com.aparaitech.abhyastracker",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#247C78"
       },
@@ -30,6 +30,7 @@
       "expo-status-bar"
     ],
     "extra": {
+      "apiUrl": "https://mpsc-upsc-study-hours.onrender.com/api",
       "eas": {
         "projectId": "6adf2512-76b5-4bc1-96ab-58406633f80f"
       }

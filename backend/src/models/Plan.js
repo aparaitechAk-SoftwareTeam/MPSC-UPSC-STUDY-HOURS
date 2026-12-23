@@ -31,6 +31,16 @@ const planSchema = new mongoose.Schema(
       type: String,
       default: null
     },
+    priority: {
+      type: String,
+      default: 'Medium',
+      trim: true
+    },
+    exam: {
+      type: String,
+      default: 'UPSC',
+      trim: true
+    },
     done: {
       type: Boolean,
       default: false

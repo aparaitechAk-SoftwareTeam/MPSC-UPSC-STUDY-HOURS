@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -7,41 +7,55 @@ import {
   ScrollView,
   SafeAreaView,
   Alert,
+  Platform,
   StyleSheet,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { getTranslation } from './translations';
 
-const STORAGE_KEY = 'abhyas_study_reminder_preferences';
+const BASE_STORAGE_KEY = 'abhyas_study_reminder_preferences';
 const TIMES = ['06:00 AM', '07:00 AM', '08:00 AM', '06:00 PM', '07:00 PM', '08:00 PM'];
+
+function showNotice(title, msg) {
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+    window.alert(`${title}\n\n${msg}`);
+  } else {
+    Alert.alert(title, msg);
+  }
+}
 
 export default function ReminderSettingsScreen({
   onBack,
+  user,
   lang = 'en',
   theme,
   isDarkMode = false,
 }) {
+  const storageKey = user?.id ? `${BASE_STORAGE_KEY}_${user.id}` : BASE_STORAGE_KEY;
   const t = (k, fb = '') => getTranslation(lang, k, fb);
   const [enabled, setEnabled] = useState(false);
   const [selectedTime, setSelectedTime] = useState('07:00 AM');
   const [loaded, setLoaded] = useState(false);
+  const latestStateRef = useRef({ enabled: false, selectedTime: '07:00 AM' });
 
   useEffect(() => {
     let active = true;
+    setLoaded(false);
 
     async function loadPreferences() {
       try {
-        const saved = await AsyncStorage.getItem(STORAGE_KEY);
+        const saved = await AsyncStorage.getItem(storageKey);
         if (saved && active) {
           const parsed = JSON.parse(saved);
-          setEnabled(Boolean(parsed.enabled));
-          if (TIMES.includes(parsed.selectedTime)) {
-            setSelectedTime(parsed.selectedTime);
-          }
+          const nextEnabled = Boolean(parsed.enabled);
+          const nextTime = TIMES.includes(parsed.selectedTime) ? parsed.selectedTime : '07:00 AM';
+          latestStateRef.current = { enabled: nextEnabled, selectedTime: nextTime };
+          setEnabled(nextEnabled);
+          setSelectedTime(nextTime);
         }
       } catch {
-        Alert.alert('Reminder settings', 'Could not load saved reminder preferences.');
+        showNotice('Reminder settings', 'Could not load saved reminder preferences.');
       } finally {
         if (active) setLoaded(true);
       }
@@ -49,18 +63,17 @@ export default function ReminderSettingsScreen({
 
     loadPreferences();
     return () => { active = false; };
-  }, []);
+  }, [storageKey]);
 
-  const savePreferences = async (nextEnabled, nextTime) => {
+  const savePreferences = async (partial) => {
+    const next = { ...latestStateRef.current, ...partial };
+    latestStateRef.current = next;
+    setEnabled(next.enabled);
+    setSelectedTime(next.selectedTime);
     try {
-      await AsyncStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ enabled: nextEnabled, selectedTime: nextTime })
-      );
-      setEnabled(nextEnabled);
-      setSelectedTime(nextTime);
+      await AsyncStorage.setItem(storageKey, JSON.stringify(next));
     } catch {
-      Alert.alert('Save failed', 'Your reminder preferences could not be saved.');
+      showNotice('Save failed', 'Your reminder preferences could not be saved.');
     }
   };
 
@@ -119,7 +132,7 @@ export default function ReminderSettingsScreen({
             <Switch
               value={enabled}
               disabled={!loaded}
-              onValueChange={(value) => savePreferences(value, selectedTime)}
+              onValueChange={(value) => savePreferences({ enabled: value })}
               trackColor={{ false: isDarkMode ? '#2D4A3E' : '#CBD5E1', true: isDarkMode ? '#065F46' : '#A7F3D0' }}
               thumbColor={enabled ? primaryColor : (isDarkMode ? '#86A394' : '#F8FAFC')}
             />
@@ -139,7 +152,7 @@ export default function ReminderSettingsScreen({
                 key={time}
                 activeOpacity={0.75}
                 disabled={!loaded}
-                onPress={() => savePreferences(enabled, time)}
+                onPress={() => savePreferences({ selectedTime: time })}
                 style={[
                   styles.timeOption,
                   {

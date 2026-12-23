@@ -13,7 +13,7 @@ import Svg, { Circle, Path, G, Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
 import BotanicalTree from './BotanicalTree';
 import JungleForestView from './JungleForestView';
-import { calculateTodayStudyStats, calculateForestGrowth, calculateRangeStudyStats, DAILY_GOAL_SECONDS, DAILY_GOAL_MINUTES } from './studyStats';
+import { getLocalDateString, calculateTodayStudyStats, calculateForestGrowth, calculateRangeStudyStats, DAILY_GOAL_SECONDS, DAILY_GOAL_MINUTES } from './studyStats';
 import { getTranslation, getSubjectName } from './translations';
 
 /**
@@ -172,28 +172,21 @@ export default function AnalyticsScreen({
   const sessionDays = useMemo(() => {
     return new Set(
       (sessions || [])
-        .filter(s => (Number(s.minutes) || 0) > 0 && s.startedAt)
-        .map(s => (s.startedAt || '').slice(0, 10))
+        .filter(s => ((Number(s.minutes) || 0) > 0 || (Number(s.durationSeconds) || 0) >= 60) && s.startedAt)
+        .map(s => getLocalDateString(s.startedAt))
         .filter(Boolean)
     );
   }, [sessions]);
 
   const currentStreak = useMemo(() => {
-    if (analytics.currentStreak && Number.isFinite(analytics.currentStreak)) {
-      return analytics.currentStreak;
-    }
     let count = 0;
     const checkDate = new Date();
-    const todayStr = [
-      checkDate.getFullYear(),
-      String(checkDate.getMonth() + 1).padStart(2, '0'),
-      String(checkDate.getDate()).padStart(2, '0')
-    ].join('-');
+    const todayStr = getLocalDateString(checkDate);
     if (!sessionDays.has(todayStr)) {
       checkDate.setDate(checkDate.getDate() - 1);
     }
     while (true) {
-      const dStr = checkDate.toISOString().slice(0, 10);
+      const dStr = getLocalDateString(checkDate);
       if (sessionDays.has(dStr)) {
         count++;
         checkDate.setDate(checkDate.getDate() - 1);
@@ -202,7 +195,7 @@ export default function AnalyticsScreen({
       }
     }
     return count;
-  }, [analytics.currentStreak, sessionDays]);
+  }, [sessionDays]);
 
   /**
    * =========================================================================
@@ -302,15 +295,27 @@ export default function AnalyticsScreen({
           count: 0
         };
       }
-      result[key].minutes += Number(session.minutes) || 0;
+      result[key].minutes += sMinutes(session);
       result[key].count += 1;
       return result;
     }, {});
   }, [rangeSessions, subjects]);
 
+  function sMinutes(session) {
+    const m = Number(session?.minutes);
+    if (Number.isFinite(m) && m > 0) return m;
+    const sec = Number(session?.durationSeconds);
+    return Number.isFinite(sec) && sec > 0 ? Math.max(1, Math.round(sec / 60)) : 0;
+  }
+
   const subjectRows = useMemo(() => {
     return Object.values(subjectTotals).sort((a, b) => b.minutes - a.minutes);
   }, [subjectTotals]);
+
+  const subjectTotalMinutes = useMemo(
+    () => subjectRows.reduce((sum, s) => sum + (Number(s.minutes) || 0), 0),
+    [subjectRows]
+  );
 
   const recentSessions = useMemo(() => {
     return rangeSessions
@@ -603,7 +608,13 @@ export default function AnalyticsScreen({
                 icon: 'trophy-outline',
                 label: t('jungleGrowthLevel', 'Jungle Level'),
                 value: `Level ${forestStats.currentStage.stageNumber}`,
-                detail: `${forestStats.currentStage.emoji} ${forestStats.currentStage.titleEn}`
+                detail: `${forestStats.currentStage.emoji} ${
+                  lang === 'mr'
+                    ? (forestStats.currentStage.titleMr || forestStats.currentStage.titleEn)
+                    : lang === 'hi'
+                      ? (forestStats.currentStage.titleHi || forestStats.currentStage.titleEn)
+                      : forestStats.currentStage.titleEn
+                }`
               },
               {
                 icon: 'flame-outline',
@@ -667,9 +678,10 @@ export default function AnalyticsScreen({
                   const minutes = Number(day.minutes) || 0;
                   const barHeight = minutes > 0 ? Math.max(8, (minutes / maxMinutes) * 110) : 4;
                   const date = new Date(`${day.date}T12:00:00`);
+                  const dateLocale = lang === 'mr' ? 'mr-IN' : lang === 'hi' ? 'hi-IN' : 'en-US';
                   const label =
                     range === '7'
-                      ? date.toLocaleDateString(undefined, { weekday: 'narrow' })
+                      ? date.toLocaleDateString(dateLocale, { weekday: 'narrow' })
                       : date.getDate() % 5 === 0 || index === 0
                         ? String(date.getDate())
                         : '';
@@ -851,7 +863,8 @@ export default function AnalyticsScreen({
                             strokeWidth={strokeWidth}
                           />
                           {subjectRows.map((subject, idx) => {
-                            const fraction = subject.minutes / rangeMinutes;
+                            const denom = subjectTotalMinutes > 0 ? subjectTotalMinutes : Math.max(1, rangeMinutes);
+                            const fraction = subject.minutes / denom;
                             const segmentLength = fraction * circumference;
                             const currentOffset = offset;
                             offset += segmentLength;
@@ -867,8 +880,7 @@ export default function AnalyticsScreen({
                                 strokeWidth={strokeWidth}
                                 strokeDasharray={`${segmentLength} ${circumference - segmentLength}`}
                                 strokeDashoffset={-currentOffset}
-                                rotation={-90}
-                                origin="85, 85"
+                                transform="rotate(-90 85 85)"
                               />
                             );
                           })}

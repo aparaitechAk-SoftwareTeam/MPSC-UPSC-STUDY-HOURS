@@ -42,17 +42,15 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
   // Inspector modal for a selected ranked student
   const [selectedRankedStudent, setSelectedRankedStudent] = useState(null);
 
-  // Helper date filtering
-  const now = Date.now();
-  const getCutoff = (tf) => {
-    if (tf === '24h') return now - 24 * 60 * 60 * 1000;
-    if (tf === '7d') return now - 7 * 24 * 60 * 60 * 1000;
-    if (tf === '30d') return now - 30 * 24 * 60 * 60 * 1000;
-    return 0; // all
-  };
-
   // Compute student rankings from data.sessions and data.users
   const { rankedList, topSummary } = useMemo(() => {
+    const now = Date.now();
+    const getCutoff = (tf) => {
+      if (tf === '24h') return now - 24 * 60 * 60 * 1000;
+      if (tf === '7d') return now - 7 * 24 * 60 * 60 * 1000;
+      if (tf === '30d') return now - 30 * 24 * 60 * 60 * 1000;
+      return 0; // all
+    };
     const sessions = data.sessions || [];
     const users = data.users || [];
     const subjects = data.subjects || [];
@@ -67,7 +65,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
     // Group by userId
     const userMap = {};
     validSessions.forEach((s) => {
-      const uid = s.userId;
+      const uid = s.userId || 'unknown';
       if (!userMap[uid]) {
         userMap[uid] = {
           userId: uid,
@@ -81,7 +79,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
       }
       userMap[uid].totalMinutes += s.minutes || 0;
       userMap[uid].sessionCount += 1;
-      userMap[uid].focusScoreSum += s.focusScore || 90;
+      userMap[uid].focusScoreSum += s.focusScore ?? 90;
       userMap[uid].sessions.push(s);
 
       const subjId = s.subjectId || 'general';
@@ -117,7 +115,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
 
       return {
         ...item,
-        name: user?.name || 'Aspirant ' + item.userId.slice(-4),
+        name: user?.name || 'Aspirant ' + String(item.userId || '').slice(-4),
         email: user?.email || 'N/A',
         role: user?.role || 'student',
         avgFocus,
@@ -207,21 +205,13 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
   return (
     <AppShell title="Study Sessions & Rankings" onSignOut={onSignOut}>
       <div className="flex flex-col gap-6">
-        {/* Top Header & Breadcrumb */}
+        {/* Top Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground mb-1">
-              <span>Management</span>
-              <span>/</span>
-              <span className="text-foreground font-semibold">Sessions & Rankings</span>
-            </div>
-            <h1 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
-              Study Sessions & Rankings
+            <p className="text-xs sm:text-sm text-muted-foreground flex items-center gap-2">
               <span className="inline-flex items-center gap-1 text-xs px-2.5 py-0.5 rounded-full font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
                 <Trophy size={13} /> Leaderboard
               </span>
-            </h1>
-            <p className="text-xs sm:text-sm text-muted-foreground mt-0.5">
               Track real-time student study hours, focus intensity, and competitive aspirant rankings.
             </p>
           </div>
@@ -348,7 +338,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
                   <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1">
                     <Calendar size={13} /> Period:
                   </span>
-                  <div className="inline-flex rounded-lg border bg-muted/40 p-1 text-xs font-medium">
+                  <div className="inline-flex flex-wrap rounded-lg border bg-muted/40 p-1 text-xs font-medium">
                     {[
                       { id: 'all', label: 'All Time' },
                       { id: '30d', label: 'Last 30 Days' },
@@ -377,7 +367,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
                   <span className="text-xs font-semibold text-muted-foreground flex items-center gap-1">
                     <TrendingUp size={13} /> Rank By:
                   </span>
-                  <div className="inline-flex rounded-lg border bg-muted/40 p-1 text-xs font-medium">
+                  <div className="inline-flex flex-wrap rounded-lg border bg-muted/40 p-1 text-xs font-medium">
                     {[
                       { id: 'hours', label: 'Study Hours', icon: Clock },
                       { id: 'sessions', label: 'Sessions Logged', icon: Timer },
@@ -753,7 +743,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
                             {/* Rank Number & Medal */}
                             <td className="py-3.5 px-4 text-center">
                               {isTop1 ? (
-                                <span className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-amber-400 text-white font-black text-xs shadow-sm ring-2 ring-amber-300">
+                                <span className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-amber-600 text-white font-black text-xs shadow-sm ring-2 ring-amber-400/50">
                                   🥇 1
                                 </span>
                               ) : isTop2 ? (
@@ -900,7 +890,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
 
               <div className="flex items-center gap-2 w-full sm:w-auto">
                 {/* Mode Filter */}
-                <div className="inline-flex rounded-lg border bg-muted/40 p-1 text-xs font-medium">
+                <div className="inline-flex flex-wrap rounded-lg border bg-muted/40 p-1 text-xs font-medium">
                   {['all', 'Pomodoro', 'Custom', 'Stopwatch'].map((m) => (
                     <button
                       key={m}
@@ -1036,7 +1026,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
                                       className={cn(
                                         'text-[10px] px-1.5 py-0.5 rounded font-bold',
                                         rank === 1
-                                          ? 'bg-amber-400 text-white'
+                                          ? 'bg-amber-600 text-white'
                                           : rank === 2
                                           ? 'bg-slate-300 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
                                           : rank === 3
@@ -1077,12 +1067,28 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
                             <div className="flex items-center gap-2">
                               <div className="w-16 h-2 rounded-full bg-muted overflow-hidden">
                                 <div
-                                  className="h-full bg-emerald-500 rounded-full"
-                                  style={{ width: `${s.focusScore || 90}%` }}
+                                  className={cn(
+                                    'h-full rounded-full',
+                                    (s.focusScore ?? 90) >= 85
+                                      ? 'bg-emerald-500'
+                                      : (s.focusScore ?? 90) >= 70
+                                      ? 'bg-amber-500'
+                                      : 'bg-rose-500'
+                                  )}
+                                  style={{ width: `${s.focusScore ?? 90}%` }}
                                 />
                               </div>
-                              <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                                {s.focusScore || 90}%
+                              <span
+                                className={cn(
+                                  'text-xs font-semibold',
+                                  (s.focusScore ?? 90) >= 85
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : (s.focusScore ?? 90) >= 70
+                                    ? 'text-amber-600 dark:text-amber-400'
+                                    : 'text-rose-600 dark:text-rose-400'
+                                )}
+                              >
+                                {s.focusScore ?? 90}%
                               </span>
                             </div>
                           </td>
@@ -1102,8 +1108,14 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
 
       {/* STUDENT DETAIL BREAKDOWN MODAL */}
       {selectedRankedStudent && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-card border rounded-2xl max-w-xl w-full p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-200">
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setSelectedRankedStudent(null)}
+        >
+          <div
+            className="bg-card border rounded-2xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-200"
+            onClick={(e) => e.stopPropagation()}
+          >
             {/* Modal Header */}
             <div className="flex items-start justify-between pb-4 border-b">
               <div className="flex items-center gap-3">
@@ -1115,7 +1127,7 @@ export default function SessionsPage({ data = {}, loading = false, load = () => 
                     <h2 className="text-lg font-bold text-foreground">
                       {selectedRankedStudent.name}
                     </h2>
-                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-400 text-white">
+                    <span className="px-2 py-0.5 rounded-full text-xs font-bold bg-amber-600 text-white">
                       Rank #{selectedRankedStudent.rank}
                     </span>
                   </div>

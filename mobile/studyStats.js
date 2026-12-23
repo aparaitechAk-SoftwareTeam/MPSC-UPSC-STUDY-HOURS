@@ -24,6 +24,9 @@ export const DAILY_GOAL_SECONDS = 28800; // 8 * 3600
  */
 export function getLocalDateString(dateInput) {
   if (!dateInput) return '';
+  if (typeof dateInput === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
+    return dateInput.trim();
+  }
   const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
   if (isNaN(d.getTime())) {
     return String(dateInput).slice(0, 10);
@@ -548,8 +551,8 @@ export function calculateRangeStudyStats(sessions = [], rangeDays = 7) {
       rangeMinutes += minutes;
       rangeSeconds += durationSec;
 
-      if (Number.isFinite(Number(s.focusScore)) && Number(s.focusScore) > 0) {
-        focusScores.push(Number(s.focusScore));
+      if (s.focusScore !== undefined && s.focusScore !== null && Number.isFinite(Number(s.focusScore))) {
+        focusScores.push(Math.min(100, Math.max(0, Number(s.focusScore))));
       }
     }
   }

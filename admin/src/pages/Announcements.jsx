@@ -36,6 +36,7 @@ import {
   AlertDialogAction,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
+import { getAdminApiBase, parseApiResponse, formatSafeDateTime } from "@/lib/api";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:4000/api";
 
@@ -63,6 +64,7 @@ export default function AnnouncementsPage({ onSignOut }) {
   const [announcements, setAnnouncements] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("all"); // 'all' | 'announcement' | 'offer'
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -83,26 +85,31 @@ export default function AnnouncementsPage({ onSignOut }) {
   // Fetch announcements & offers from the real backend (GET /api/notifications)
   const fetchAnnouncements = useCallback(async (isRefresh = false) => {
     const token = localStorage.getItem("abhyas_admin_token");
-    if (!token) return;
+    if (!token) {
+      setLoading(false);
+      return;
+    }
 
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
+    setError("");
 
     try {
       const res = await fetch(API + "/notifications", {
         headers: { Authorization: "Bearer " + token },
       });
 
+      const data = await parseApiResponse(res);
       if (!res.ok) {
-        throw new Error(`Failed to load announcements (HTTP ${res.status})`);
+        throw new Error(data.error || `Failed to load announcements (HTTP ${res.status})`);
       }
 
-      const data = await res.json();
       setAnnouncements(Array.isArray(data) ? data : []);
       if (isRefresh) {
         toast.success("Announcements refreshed");
       }
     } catch (err) {
+      setError(err.message || "Could not load announcements");
       toast.error(err.message || "Could not load announcements");
     } finally {
       setLoading(false);
@@ -161,23 +168,23 @@ export default function AnnouncementsPage({ onSignOut }) {
       isActive: Boolean(form.isActive),
       ...(isOffer
         ? {
-            offerTitle: effectiveTitle,
-            offerDescription: effectiveMsg,
-            offerBadge: form.offerBadge.trim() || "PREMIUM OFFER",
-            offerImage: form.offerImage.trim(),
-            originalPrice: form.originalPrice !== "" ? Number(form.originalPrice) : null,
-            offerPrice: form.offerPrice !== "" ? Number(form.offerPrice) : null,
-            discount: form.discount.trim(),
-            courseName: form.courseName.trim(),
-            validFrom: form.validFrom,
-            validUntil: form.validUntil,
-            ctaText: form.ctaText.trim() || "Subscribe Now",
-            ctaLink: form.ctaLink.trim() || "Premium",
-            popupEnabled: Boolean(form.popupEnabled),
-          }
+          offerTitle: effectiveTitle,
+          offerDescription: effectiveMsg,
+          offerBadge: form.offerBadge.trim() || "PREMIUM OFFER",
+          offerImage: form.offerImage.trim(),
+          originalPrice: form.originalPrice !== "" ? Number(form.originalPrice) : null,
+          offerPrice: form.offerPrice !== "" ? Number(form.offerPrice) : null,
+          discount: form.discount.trim(),
+          courseName: form.courseName.trim(),
+          validFrom: form.validFrom,
+          validUntil: form.validUntil,
+          ctaText: form.ctaText.trim() || "Subscribe Now",
+          ctaLink: form.ctaLink.trim() || "Premium",
+          popupEnabled: Boolean(form.popupEnabled),
+        }
         : {
-            popupEnabled: false,
-          }),
+          popupEnabled: false,
+        }),
     };
 
     try {
@@ -193,7 +200,7 @@ export default function AnnouncementsPage({ onSignOut }) {
         body: JSON.stringify(payload),
       });
 
-      const data = await res.json();
+      const data = await parseApiResponse(res);
       if (!res.ok) {
         throw new Error(data.error || "Failed to save");
       }
@@ -308,10 +315,9 @@ export default function AnnouncementsPage({ onSignOut }) {
           Authorization: "Bearer " + token,
         },
       });
-
+      const data = await parseApiResponse(res);
       if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
-        throw new Error(j.error || `HTTP ${res.status}`);
+        throw new Error(data?.error || data?.message || `HTTP ${res.status}`);
       }
 
       toast.success("Deleted successfully");
@@ -352,7 +358,7 @@ export default function AnnouncementsPage({ onSignOut }) {
   return (
     <AppShell title="Announcements" onSignOut={onSignOut}>
       <div className="flex flex-col gap-6">
-        {/* Page Header & Breadcrumb */}
+        {/* Top Bar & Actions */}
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-1">
@@ -364,6 +370,9 @@ export default function AnnouncementsPage({ onSignOut }) {
             <p className="mt-1 text-xs text-muted-foreground">
               Broadcast platform announcements and manage Premium Offers shown to students after login.
             </p>
+            {error && (
+              <p className="mt-1.5 text-xs font-medium text-destructive">{error}</p>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -921,10 +930,10 @@ export default function AnnouncementsPage({ onSignOut }) {
                             <span>
                               {item.createdAt
                                 ? new Date(item.createdAt).toLocaleDateString("en-GB", {
-                                    day: "numeric",
-                                    month: "short",
-                                    year: "numeric",
-                                  })
+                                  day: "numeric",
+                                  month: "short",
+                                  year: "numeric",
+                                })
                                 : "—"}
                             </span>
                           )}
@@ -1135,8 +1144,12 @@ export default function AnnouncementsPage({ onSignOut }) {
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               disabled={isDeleting}
-              onClick={handleConfirmDelete}
+              onClick={(e) => {
+                e.preventDefault();
+                handleConfirmDelete();
+              }}
             >
+              {isDeleting ? "Deleting..." : "Confirm Delete"}
               {isDeleting ? "Deleting..." : "Confirm Delete"}
             </AlertDialogAction>
           </AlertDialogFooter>

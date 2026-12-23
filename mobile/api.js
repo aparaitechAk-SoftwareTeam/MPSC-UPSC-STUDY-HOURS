@@ -6,18 +6,59 @@ let cachedApiBase = null;
 
 export const PRODUCTION_CLOUD_API = 'https://mpsc-upsc-study-hours.onrender.com/api';
 
-// Immediately restore saved server IP from local storage
+const isDevRuntime = typeof __DEV__ !== 'undefined'
+  ? Boolean(__DEV__)
+  : process.env.NODE_ENV !== 'production';
+
+const isProductionRuntime = !isDevRuntime;
+const isProductionNative = Platform.OS !== 'web' && !isDevRuntime;
+
+export const normalizeApiBase = (url) => {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return trimmed.endsWith('/api') ? trimmed : `${trimmed}/api`;
+};
+
+const isLocalOrLanUrl = (url) =>
+  /^http:\/\/(localhost|127\.0\.0\.1|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/i.test(String(url || '').trim());
+
+const getConfiguredEnvApi = () => {
+  const raw = process.env.EXPO_PUBLIC_API_URL;
+  if (raw && typeof raw === 'string' && raw.trim()) {
+    return normalizeApiBase(raw);
+  }
+  return '';
+};
+
+const getConfiguredLocalFallbackApi = () => {
+  const raw = process.env.EXPO_PUBLIC_LOCAL_FALLBACK_API;
+  if (raw && typeof raw === 'string' && raw.trim()) {
+    return normalizeApiBase(raw);
+  }
+  return '';
+};
+
+// Immediately restore saved server URL from local storage (ignore local LAN/loopback overrides in production APK)
 AsyncStorage.getItem('@abhyas_custom_api_base').then((saved) => {
   if (saved && saved.trim()) {
-    customApiBase = saved.trim().replace(/\/+$/, '');
-    cachedApiBase = customApiBase;
+    const normalized = normalizeApiBase(saved);
+    if (isProductionRuntime && isLocalOrLanUrl(normalized)) {
+      return;
+    }
+    customApiBase = normalized;
+    cachedApiBase = normalized;
   }
 }).catch(() => {});
 
 export const setCustomApiBase = async (url) => {
   if (url && url.trim()) {
-    customApiBase = url.trim().replace(/\/+$/, '');
-    cachedApiBase = customApiBase;
+    const normalized = normalizeApiBase(url);
+    if (isProductionRuntime && isLocalOrLanUrl(normalized)) {
+      return;
+    }
+    customApiBase = normalized;
+    cachedApiBase = normalized;
     try {
       await AsyncStorage.setItem('@abhyas_custom_api_base', customApiBase);
     } catch {}
@@ -43,36 +84,53 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 
 /**
  * Returns candidate API endpoints based on the active runtime environment.
- * Evaluates dynamically on call so network or host changes are immediately reflected.
- * Supports switching between Wi-Fi networks seamlessly.
+ * Production native APK builds strictly use HTTPS production endpoints without localhost or LAN IPs.
+ * Local development builds keep LAN/Metro/emulator discovery isolated from production.
  */
 export const getCandidateApiUrls = () => {
   const candidates = [];
+  const envApi = getConfiguredEnvApi();
+  const localFallbackApi = getConfiguredLocalFallbackApi();
 
-  // 1. Web browser: prioritize current origin host and local loopbacks
-  // On web, window.location.hostname is ALWAYS the actual host you navigated to (e.g. localhost, 127.0.0.1)
-  if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.hostname) {
-    const host = window.location.hostname;
-    candidates.push(`http://${host}:4000/api`);
-    if (host !== 'localhost') candidates.push('http://localhost:4000/api');
-    if (host !== '127.0.0.1') candidates.push('http://127.0.0.1:4000/api');
+  if (isProductionRuntime) {
+    if (isProductionNative && localFallbackApi) {
+      candidates.push(localFallbackApi);
+    }
+    if (customApiBase && !isLocalOrLanUrl(customApiBase)) {
+      candidates.push(customApiBase);
+    }
+    if (envApi && !isLocalOrLanUrl(envApi)) {
+      candidates.push(envApi);
+    }
+    candidates.push(PRODUCTION_CLOUD_API);
+    return Array.from(new Set(candidates.filter(Boolean)));
   }
 
-  // 2. User-defined custom server override (if configured)
+  // Web browser in development mode: never probe LAN/hotspot IPs or silently fall back to cloud on localhost
+  if (Platform.OS === 'web') {
+    const host = typeof window !== 'undefined' && window.location?.hostname ? window.location.hostname : 'localhost';
+    const isHostedWeb = host !== 'localhost' && host !== '127.0.0.1' && !/^(10\.|192\.168\.|172\.)/.test(host);
+    if (isHostedWeb || (typeof window !== 'undefined' && window.location?.protocol === 'https:')) {
+      if (customApiBase && !isLocalOrLanUrl(customApiBase)) candidates.push(customApiBase);
+      if (envApi && !isLocalOrLanUrl(envApi)) candidates.push(envApi);
+      candidates.push(PRODUCTION_CLOUD_API);
+      return Array.from(new Set(candidates.filter(Boolean)));
+    }
+    if (customApiBase && isLocalOrLanUrl(customApiBase)) candidates.push(customApiBase);
+    candidates.push(`http://${host}:4000/api`);
+    if (envApi && isLocalOrLanUrl(envApi)) candidates.push(envApi);
+    return Array.from(new Set(candidates.filter(Boolean)));
+  }
+
+  // Development native / local web configuration
   if (customApiBase) {
     candidates.push(customApiBase);
   }
-
-  // 3. Environment variable override for deployed remote backend or APK builds
-  if (process.env.EXPO_PUBLIC_API_URL && typeof process.env.EXPO_PUBLIC_API_URL === 'string' && process.env.EXPO_PUBLIC_API_URL.trim()) {
-    candidates.push(process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/+$/, ''));
+  if (envApi) {
+    candidates.push(envApi);
   }
 
-  // 4. Production Cloud Backend: Universal 24/7 access from ANY network, mobile 4G/5G data, or Wi-Fi
-  candidates.push(PRODUCTION_CLOUD_API);
-
-  // 5. Metro Bundler dynamic host (Expo Go on physical mobile devices / emulators)
-  // In Expo Go, scriptURL contains the EXACT current IP of the development PC on WHATEVER Wi-Fi it is currently on!
+  // Metro Bundler dynamic host (Expo Go on physical mobile devices / emulators)
   const scriptURL = NativeModules?.SourceCode?.scriptURL;
   if (scriptURL) {
     const metroHost = scriptURL.split('://')[1]?.split('/')[0]?.split(':')[0];
@@ -81,24 +139,21 @@ export const getCandidateApiUrls = () => {
     }
   }
 
-  // 6. Current local development PC IP
+  // Local development fallbacks (dev only)
+  candidates.push('http://192.168.1.27:4000/api');
   candidates.push('http://192.168.1.5:4000/api');
+  candidates.push('http://192.168.137.1:4000/api');
+  candidates.push('http://192.168.43.1:4000/api');
+  candidates.push('http://172.20.10.1:4000/api');
 
-  // 7. Common Mobile Hotspot Gateways (Windows Mobile Hotspot, Android Hotspot, iOS Hotspot)
-  candidates.push('http://192.168.137.1:4000/api'); // Windows Mobile Hotspot default host gateway
-  candidates.push('http://192.168.43.1:4000/api');  // Android Hotspot default gateway
-  candidates.push('http://172.20.10.1:4000/api');   // iOS Personal Hotspot default gateway
-
-  // 8. Android emulator loopback alias
   if (Platform.OS === 'android') {
     candidates.push('http://10.0.2.2:4000/api');
   }
 
-  // 9. Standard local loopback endpoints
   candidates.push('http://localhost:4000/api');
   candidates.push('http://127.0.0.1:4000/api');
+  candidates.push(PRODUCTION_CLOUD_API);
 
-  // De-duplicate while preserving candidate priority
   return Array.from(new Set(candidates.filter(Boolean)));
 };
 
@@ -106,27 +161,44 @@ export const getCandidateApiUrls = () => {
  * Returns the currently active working API base URL.
  */
 export const getApiBase = () => {
-  // Web browser always connects to the active host or localhost
+  const envApi = getConfiguredEnvApi();
+  const localFallbackApi = getConfiguredLocalFallbackApi();
+
+  if (isProductionRuntime) {
+    if (cachedApiBase && (!isLocalOrLanUrl(cachedApiBase) || (isProductionNative && cachedApiBase === localFallbackApi))) {
+      return cachedApiBase;
+    }
+    if (isProductionNative && localFallbackApi) return localFallbackApi;
+    if (customApiBase && !isLocalOrLanUrl(customApiBase)) return customApiBase;
+    if (envApi && !isLocalOrLanUrl(envApi)) return envApi;
+    return PRODUCTION_CLOUD_API;
+  }
+
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.hostname) {
     const currentHost = window.location.hostname;
-    // On web, if accessing via localhost or 127.0.0.1, ALWAYS use localhost:4000/api!
-    // Never let an obsolete mobile Wi-Fi IP override web localhost!
     if (currentHost === 'localhost' || currentHost === '127.0.0.1') {
       return `http://${currentHost}:4000/api`;
     }
     if (customApiBase) return customApiBase;
+    if (envApi) return envApi;
+    if (currentHost.includes('onrender.com') || window.location.protocol === 'https:') {
+      return PRODUCTION_CLOUD_API;
+    }
     return `http://${currentHost}:4000/api`;
   }
+
   if (customApiBase) return customApiBase;
   if (cachedApiBase) return cachedApiBase;
-  if (process.env.EXPO_PUBLIC_API_URL && typeof process.env.EXPO_PUBLIC_API_URL === 'string' && process.env.EXPO_PUBLIC_API_URL.trim()) {
-    return process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/+$/, '');
-  }
+  if (envApi) return envApi;
   return PRODUCTION_CLOUD_API;
 };
 
 export const setApiBase = (url) => {
-  if (url) cachedApiBase = url;
+  if (url) {
+    const normalized = normalizeApiBase(url);
+    if (isProductionRuntime && isLocalOrLanUrl(normalized)) return;
+    cachedApiBase = normalized;
+  }
 };
 
 /**
@@ -134,7 +206,7 @@ export const setApiBase = (url) => {
  */
 export async function testApiConnection(baseUrl, customTimeout) {
   try {
-    const clean = (baseUrl || getApiBase()).replace(/\/+$/, '');
+    const clean = normalizeApiBase(baseUrl || getApiBase());
     const isCloud = clean.startsWith('https://') || clean.includes('onrender.com');
     const timeoutMs = customTimeout || (isCloud ? 10000 : 2500);
     const controller = new AbortController();
@@ -152,9 +224,10 @@ export async function testApiConnection(baseUrl, customTimeout) {
 }
 
 /**
- * Smart, resilient API fetch that automatically fails over between candidates.
- * Remote cloud URLs get up to 15s to tolerate mobile carrier latency and Render cold start.
- * Local candidates get fast 2s timeout so offline failover is instantaneous.
+ * Resilient API fetch.
+ * - Production APKs only call configured HTTPS backend endpoints.
+ * - HTTP 4xx responses (including 404 route errors) are returned directly and NEVER disguised as network timeouts.
+ * - Only network failures or 502/503/504 gateway errors fail over when multiple candidates exist.
  */
 export async function smartApiFetch(route, options = {}) {
   const path = route.startsWith('/') ? route : '/' + route;
@@ -166,13 +239,17 @@ export async function smartApiFetch(route, options = {}) {
   ];
 
   let lastError = null;
+  let lastUnmountedRouteResponse = null;
 
   for (let i = 0; i < candidates.length; i++) {
     const base = candidates[i];
     const fullUrl = base + path;
 
     const isCloud = base.startsWith('https://') || base.includes('onrender.com');
-    const defaultTimeout = isCloud ? 15000 : (candidates.length > 1 && i < candidates.length - 1 ? 2000 : 4000);
+    const isLastCandidate = i === candidates.length - 1;
+    const defaultTimeout = isCloud
+      ? 15000
+      : (isLastCandidate ? 10000 : 2500);
     const timeoutMs = options.timeout || defaultTimeout;
 
     const controller = new AbortController();
@@ -187,23 +264,43 @@ export async function smartApiFetch(route, options = {}) {
       const res = await fetch(fullUrl, mergedOptions);
       clearTimeout(timeoutId);
 
-      // Successfully contacted server! Lock onto this working base URL
-      cachedApiBase = base;
+      // Fail over on unmounted remote routes when another backend candidate exists
+      if (res.status === 404 && i < candidates.length - 1) {
+        const preview = await res.clone().text().catch(() => '');
+        if (preview.includes('API endpoint not found')) {
+          lastUnmountedRouteResponse = res;
+          continue;
+        }
+      }
+
+      // Fail over on transient gateway / upstream delivery errors (502/503/504) if there are other candidates left.
+      const isGatewayError = res.status === 502 || res.status === 503 || res.status === 504;
+      if (isGatewayError && i < candidates.length - 1) {
+        console.warn(`[smartApiFetch] ${base}${path} returned ${res.status}, trying next candidate...`);
+        lastError = new Error(`HTTP ${res.status} from ${base}`);
+        continue;
+      }
+
+      if (res.ok) {
+        cachedApiBase = base;
+      }
       return res;
     } catch (err) {
       clearTimeout(timeoutId);
       lastError = err;
-      // Invalidate cached base if candidate failed
       if (base === cachedApiBase) {
         cachedApiBase = null;
       }
-      // If customApiBase was unreachable on this Wi-Fi, remove it so future requests don't hang!
       if (base === customApiBase) {
         console.warn('[smartApiFetch] Custom API base unreachable, falling back:', customApiBase);
         customApiBase = null;
       }
       continue;
     }
+  }
+
+  if (lastUnmountedRouteResponse) {
+    return lastUnmountedRouteResponse;
   }
 
   if (lastError && (lastError.name === 'AbortError' || String(lastError.message).toLowerCase().includes('abort'))) {
@@ -229,6 +326,7 @@ export async function parseJsonSafe(res) {
 
 export default {
   PRODUCTION_CLOUD_API,
+  normalizeApiBase,
   getCandidateApiUrls,
   getApiBase,
   setApiBase,

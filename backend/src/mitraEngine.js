@@ -898,6 +898,59 @@ async function queryFreeAiLLM(message, lang = 'en', user = null) {
   return null;
 }
 
+function safeEvaluateMath(rawExpr) {
+  const tokens = String(rawExpr || '').match(/\d+(?:\.\d+)?|[+\-*/()]/g);
+  if (!tokens || tokens.join('') !== String(rawExpr || '').replace(/\s+/g, '')) {
+    return NaN;
+  }
+  let pos = 0;
+  function parseExpr() {
+    let val = parseTerm();
+    while (pos < tokens.length && (tokens[pos] === '+' || tokens[pos] === '-')) {
+      const op = tokens[pos++];
+      const rhs = parseTerm();
+      val = op === '+' ? val + rhs : val - rhs;
+    }
+    return val;
+  }
+  function parseTerm() {
+    let val = parseFactor();
+    while (pos < tokens.length && (tokens[pos] === '*' || tokens[pos] === '/')) {
+      const op = tokens[pos++];
+      const rhs = parseFactor();
+      if (op === '/') {
+        if (rhs === 0) return NaN;
+        val = val / rhs;
+      } else {
+        val = val * rhs;
+      }
+    }
+    return val;
+  }
+  function parseFactor() {
+    const tok = tokens[pos];
+    if (tok === '+' || tok === '-') {
+      pos++;
+      const f = parseFactor();
+      return tok === '-' ? -f : f;
+    }
+    if (tok === '(') {
+      pos++;
+      const val = parseExpr();
+      if (tokens[pos] !== ')') return NaN;
+      pos++;
+      return val;
+    }
+    if (tok !== undefined && /^\d+(?:\.\d+)?$/.test(tok)) {
+      pos++;
+      return Number(tok);
+    }
+    return NaN;
+  }
+  const result = parseExpr();
+  return pos === tokens.length && Number.isFinite(result) ? result : NaN;
+}
+
 // -------------------------------------------------------------
 // Universal AI Knowledge & Question-Answering Engine (Answers Everything)
 // -------------------------------------------------------------
@@ -912,7 +965,7 @@ async function answerUniversalQuestion(query, lang = 'en', user = null) {
     try {
       const rawExpr = (mathWords ? mathWords[1] : clean).replace(/%/g, '*0.01').replace(/x/gi, '*');
       if (/^[\d\s\+\-\*\/\(\)\.]+$/.test(rawExpr)) {
-        const result = Function(`'use strict'; return (${rawExpr})`)();
+        const result = safeEvaluateMath(rawExpr);
         if (typeof result === 'number' && !isNaN(result)) {
           return {
             text: lang === 'mr'
@@ -1325,11 +1378,15 @@ async function processMitraMessage(arg1, arg2 = 'en', arg3 = {}, arg4 = null, ar
     };
   }
 
-  // 3. Dynamic Progress (Actual Student Data)
+  // 3. Dynamic Progress (Actual Student Data - IST calendar alignment)
   const isProgress = PROGRESS_KEYWORDS.some(k => cleanMsg.includes(k.toLowerCase()));
   if (isProgress) {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const todaySessions = (sessions || []).filter(s => s.startedAt && s.startedAt.slice(0, 10) === todayStr);
+    const toIstDateStr = (d) => {
+      const shifted = new Date(new Date(d).getTime() + 330 * 60 * 1000);
+      return isNaN(shifted.getTime()) ? '' : shifted.toISOString().slice(0, 10);
+    };
+    const todayStr = toIstDateStr(Date.now());
+    const todaySessions = (sessions || []).filter(s => s.startedAt && toIstDateStr(s.startedAt) === todayStr);
     const todayMins = todaySessions.reduce((sum, s) => sum + (Number(s.minutes) || 0), 0);
     const hrs = Math.floor(todayMins / 60);
     const mins = todayMins % 60;

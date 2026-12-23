@@ -38,9 +38,10 @@ import {
 } from 'recharts';
 import { AppShell } from '@/components/app-shell';
 import { cn } from '@/lib/utils';
+import { getAdminApiBase } from '@/lib/api';
 import { toast } from 'sonner';
 
-const API = import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
+const API = getAdminApiBase();
 
 export default function StudentDetailsPage({ data = {}, loading = false, load, onSignOut }) {
   const { studentId } = useParams();
@@ -95,6 +96,7 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
       const token = localStorage.getItem('abhyas_admin_token');
       if (!token) {
         setError('Authentication required');
+        setLocalLoading(false);
         return;
       }
 
@@ -175,7 +177,7 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
     const totalMinutes = studentSessions.reduce((acc, s) => acc + (s.minutes || 0), 0);
     const totalHours = (totalMinutes / 60).toFixed(1);
     const avgFocus = Math.round(
-      studentSessions.reduce((acc, s) => acc + (s.focusScore || 90), 0) / studentSessions.length
+      studentSessions.reduce((acc, s) => acc + (s.focusScore ?? 90), 0) / studentSessions.length
     );
 
     // Subject breakdown
@@ -236,13 +238,16 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
     });
   }, [studentSessions, localSubjects, sessionSearch, modeFilter]);
 
-  // Copy ID to clipboard
-  const handleCopyId = () => {
-    if (student?.id) {
-      navigator.clipboard.writeText(student.id);
-      setCopiedId(true);
-      toast.success('Student ID copied to clipboard');
-      setTimeout(() => setCopiedId(false), 2000);
+  const handleCopyId = async () => {
+    if (student?.id && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(student.id);
+        setCopiedId(true);
+        toast.success('Student ID copied to clipboard');
+        setTimeout(() => setCopiedId(false), 2000);
+      } catch {
+        toast.info(`Student ID: ${student.id}`);
+      }
     }
   };
 
@@ -274,17 +279,6 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
             >
               <ArrowLeft size={14} /> Back to Students
             </button>
-            <div className="flex items-center gap-2 text-xs text-muted-foreground font-medium">
-              <span>Management</span>
-              <span>/</span>
-              <Link to="/students" className="hover:text-foreground transition-colors">
-                Students
-              </Link>
-              <span>/</span>
-              <span className="text-foreground font-semibold line-clamp-1">
-                {student ? student.name : `Student ${studentId}`}
-              </span>
-            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -317,7 +311,9 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
             <div className="h-12 w-12 rounded-2xl bg-destructive/10 text-destructive grid place-items-center mx-auto">
               <AlertCircle size={24} />
             </div>
-            <h3 className="text-lg font-bold text-foreground">Student Account Not Found</h3>
+            <h3 className="text-lg font-bold text-foreground">
+              {error ? 'Unable to Load Student Details' : 'Student Account Not Found'}
+            </h3>
             <p className="text-xs text-muted-foreground leading-relaxed">
               {error ||
                 `No student account matches the ID "${studentId}". The account may have been removed or the link is invalid.`}
@@ -347,7 +343,7 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
 
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h1 className="text-xl font-bold text-foreground">{student.name}</h1>
+                      <h2 className="text-xl font-bold text-foreground">{student.name}</h2>
                       <span
                         className={cn(
                           'px-2.5 py-0.5 rounded-full text-xs font-semibold capitalize',
@@ -802,7 +798,7 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
 
                 <div className="flex items-center gap-2 w-full sm:w-auto">
                   {/* Mode Filter */}
-                  <div className="inline-flex rounded-lg border bg-muted/40 p-1 text-xs font-medium">
+                  <div className="inline-flex flex-wrap rounded-lg border bg-muted/40 p-1 text-xs font-medium">
                     {['all', 'Pomodoro', 'Custom', 'Stopwatch'].map((m) => (
                       <button
                         key={m}
@@ -903,26 +899,26 @@ export default function StudentDetailsPage({ data = {}, loading = false, load, o
                                   <div
                                     className={cn(
                                       'h-full rounded-full',
-                                      (s.focusScore || 90) >= 85
+                                      (s.focusScore ?? 90) >= 85
                                         ? 'bg-emerald-500'
-                                        : (s.focusScore || 90) >= 70
+                                        : (s.focusScore ?? 90) >= 70
                                         ? 'bg-amber-500'
                                         : 'bg-rose-500'
                                     )}
-                                    style={{ width: `${s.focusScore || 90}%` }}
+                                    style={{ width: `${s.focusScore ?? 90}%` }}
                                   />
                                 </div>
                                 <span
                                   className={cn(
                                     'text-xs font-bold',
-                                    (s.focusScore || 90) >= 85
+                                    (s.focusScore ?? 90) >= 85
                                       ? 'text-emerald-600 dark:text-emerald-400'
-                                      : (s.focusScore || 90) >= 70
+                                      : (s.focusScore ?? 90) >= 70
                                       ? 'text-amber-600 dark:text-amber-400'
                                       : 'text-rose-600 dark:text-rose-400'
                                   )}
                                 >
-                                  {s.focusScore || 90}%
+                                  {s.focusScore ?? 90}%
                                 </span>
                               </div>
                             </td>

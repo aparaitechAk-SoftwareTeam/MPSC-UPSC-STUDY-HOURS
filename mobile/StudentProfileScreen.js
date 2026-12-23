@@ -105,7 +105,7 @@ export default function StudentProfileScreen({
     border: theme?.border || theme?.line || (isDarkMode ? '#17382A' : '#D1FAE5'),
     green: theme?.green || '#10B981',
     amber: theme?.amber || '#D99536',
-    amberSoft: theme?.amberSoft || '#FFF3DF',
+    amberSoft: theme?.amberSoft || (isDarkMode ? '#3b2f15' : '#FFF3DF'),
     red: theme?.red || '#DC2626',
   };
   const INK = C.ink;
@@ -153,14 +153,27 @@ export default function StudentProfileScreen({
       errors.name = 'Use letters, spaces, apostrophes, periods, or hyphens.';
     }
 
-    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+  const showProfileNotice = (title, message) => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+      window.alert(`${title}\n\n${message}`);
+    } else {
+      Alert.alert(title, message);
+    }
+  };
+
+    if (!cleanEmail) {
+      errors.email = 'Email address is required.';
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       errors.email = 'Please enter a valid email address.';
     }
 
     if (cleanMobile) {
+      const normalizedMobile = cleanMobile.replace(/\s+/g, '');
+      const validIndian = /^(?:\+91[-]?)?[6-9]\d{9}$/.test(normalizedMobile);
       const digits = cleanMobile.replace(/\D/g, '');
-      if (!/^(?:\+91[\s-]?)?[6-9]\d{9}$/.test(cleanMobile) || digits.length !== 10) {
-        errors.mobile = 'Enter a valid 10-digit Indian mobile number.';
+      const validDigitCount = digits.length === 10 || (digits.length === 12 && digits.startsWith('91'));
+      if (!validIndian || !validDigitCount) {
+        errors.mobile = 'Enter a valid 10-digit Indian mobile number (optionally +91).';
       }
     }
 
@@ -172,13 +185,12 @@ export default function StudentProfileScreen({
 
   const profileErrors = showValidation ? validateProfile() : {};
 
-
   const saveProfile = async () => {
     setShowValidation(true);
     const errors = validateProfile();
 
     if (Object.keys(errors).length > 0) {
-      Alert.alert('Please check your details', 'Correct the highlighted fields before saving.');
+      showProfileNotice('Please check your details', Object.values(errors)[0] || 'Correct the highlighted fields before saving.');
       return;
     }
     const updatedName = name.trim();
@@ -186,51 +198,6 @@ export default function StudentProfileScreen({
     const updatedMobile = mobile.trim();
     const updatedExam = exam.trim();
     const updatedSubjects = subjects.trim();
-
-    if (!updatedName) {
-      Alert.alert('Required field', 'Please enter your full name.');
-      return;
-    }
-
-    if (!/^[\p{L}\p{M}][\p{L}\p{M}\s.'-]*$/u.test(updatedName)) {
-      Alert.alert(
-        'Invalid name',
-        'Use letters, spaces, apostrophes, periods, or hyphens in your name.'
-      );
-      return;
-    }
-
-    if (
-      updatedEmail &&
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(updatedEmail)
-    ) {
-      Alert.alert('Invalid email', 'Please enter a valid email address.');
-      return;
-    }
-
-    if (updatedMobile) {
-      const digits = updatedMobile.replace(/\D/g, '');
-      const validIndianMobile =
-        /^(?:\+91[\s-]?)?[6-9]\d{9}$/.test(updatedMobile);
-
-      if (!validIndianMobile || digits.length !== 10) {
-        Alert.alert(
-          'Invalid mobile number',
-          'Enter a valid 10-digit Indian mobile number, optionally starting with +91.'
-        );
-        return;
-      }
-    }
-
-    if (!updatedExam) {
-      Alert.alert('Required field', 'Please enter your exam target.');
-      return;
-    }
-
-    if (!updatedSubjects) {
-      Alert.alert('Required field', 'Please enter your preferred subjects.');
-      return;
-    }
 
     const updatedUser = {
       ...user,
@@ -259,13 +226,14 @@ export default function StudentProfileScreen({
       setSubjects(confirmedUser.preferredSubjects || updatedSubjects);
 
       setEditing(false);
+      setShowValidation(false);
 
-      Alert.alert(
+      showProfileNotice(
         'Profile updated',
         'Your profile has been saved to your account.'
       );
     } catch (error) {
-      Alert.alert(
+      showProfileNotice(
         'Unable to save profile',
         error?.message || 'Your changes could not be saved. Please try again.'
       );
@@ -407,6 +375,7 @@ export default function StudentProfileScreen({
                   setMobile(user?.mobile || user?.phone || '');
                   setExam(user?.examTarget || 'MPSC / UPSC');
                   setSubjects(user?.preferredSubjects || 'Polity, History');
+                  setShowValidation(false);
                   setEditing(false);
                 }}
                 style={{
@@ -418,7 +387,7 @@ export default function StudentProfileScreen({
                   paddingVertical: 5,
                   borderRadius: 14,
                   borderWidth: 1.5,
-                  borderColor: '#fca5a5'
+                  borderColor: isDarkMode ? '#7f1d1d' : '#fca5a5'
                 }}
                 accessibilityLabel="Cancel editing"
                 activeOpacity={0.7}
@@ -560,10 +529,9 @@ export default function StudentProfileScreen({
             value={name}
             onChangeText={(value) => { setName(value); if (!showValidation) setShowValidation(true); }}
             icon="person-outline"
-           editing={editing}
+            editing={editing}
             error={profileErrors.name}
-              styles={styles}
-              C={C} />
+          />
           <View style={styles.separator} />
 
           <ProfileField
@@ -574,10 +542,9 @@ export default function StudentProfileScreen({
             onChangeText={(value) => { setEmail(value); if (!showValidation) setShowValidation(true); }}
             icon="mail-outline"
             keyboardType="email-address"
-           editing={editing}
+            editing={editing}
             error={profileErrors.email}
-              styles={styles}
-              C={C} />
+          />
           <View style={styles.separator} />
 
           <ProfileField
@@ -588,10 +555,9 @@ export default function StudentProfileScreen({
             onChangeText={(value) => { setMobile(value); if (!showValidation) setShowValidation(true); }}
             icon="call-outline"
             keyboardType="phone-pad"
-           editing={editing}
+            editing={editing}
             error={profileErrors.mobile}
-              styles={styles}
-              C={C} />
+          />
           <View style={styles.separator} />
 
           <ProfileField
@@ -601,10 +567,9 @@ export default function StudentProfileScreen({
             value={exam}
             onChangeText={(value) => { setExam(value); if (!showValidation) setShowValidation(true); }}
             icon="school-outline"
-           editing={editing}
+            editing={editing}
             error={profileErrors.exam}
-              styles={styles}
-              C={C} />
+          />
           <View style={styles.separator} />
 
           <ProfileField
@@ -614,10 +579,9 @@ export default function StudentProfileScreen({
             value={subjects}
             onChangeText={(value) => { setSubjects(value); if (!showValidation) setShowValidation(true); }}
             icon="book-outline"
-           editing={editing}
+            editing={editing}
             error={profileErrors.subjects}
-              styles={styles}
-              C={C} />
+          />
         </View>
 
         {/* All App Sections & Tools (Dashboard, Syllabus Tracker, Focus Timer, Study Planner, Study Analytics, Premium, Ticket Support) */}
@@ -642,8 +606,8 @@ export default function StudentProfileScreen({
                   <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                     <Text style={styles.fieldValue}>{item.title}</Text>
                     {Boolean(item.badge) && (
-                      <View style={{ backgroundColor: '#fee2e2', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, marginLeft: 8 }}>
-                        <Text style={{ color: '#dc2626', fontSize: 10, fontWeight: '800' }}>{item.badge}</Text>
+                      <View style={{ backgroundColor: isDarkMode ? '#3b181e' : '#fee2e2', borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, marginLeft: 8 }}>
+                        <Text style={{ color: isDarkMode ? '#fca5a5' : '#dc2626', fontSize: 10, fontWeight: '800' }}>{item.badge}</Text>
                       </View>
                     )}
                   </View>
@@ -771,6 +735,7 @@ export default function StudentProfileScreen({
                 setMobile(user?.mobile || user?.phone || '');
                 setExam(user?.examTarget || 'MPSC / UPSC');
                 setSubjects(user?.preferredSubjects || 'Polity, History');
+                setShowValidation(false);
                 setEditing(false);
               }}
             >

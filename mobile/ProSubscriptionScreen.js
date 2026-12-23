@@ -20,13 +20,152 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getTranslation } from './translations';
 import { smartApiFetch } from './api';
 
-// Safe require for react-native-razorpay native module (avoids crash on web or unlinked envs)
+// Safe require for react-native-razorpay native module on Android/iOS (avoids loading native emitter on web)
 let RazorpayCheckout = null;
-try {
-  const rzpModule = require('react-native-razorpay');
-  RazorpayCheckout = rzpModule.default || rzpModule;
-} catch (_) {
-  RazorpayCheckout = null;
+if (Platform.OS !== 'web') {
+  try {
+    const rzpModule = require('react-native-razorpay');
+    RazorpayCheckout = rzpModule.default || rzpModule;
+  } catch (_) {
+    RazorpayCheckout = null;
+  }
+}
+
+const RAZORPAY_WEB_SCRIPT_URL = 'https://checkout.razorpay.com/v1/checkout.js';
+let razorpayWebScriptPromise = null;
+
+export function loadRazorpayWebCheckout() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.reject(new Error('Browser environment unavailable for Razorpay web checkout.'));
+  }
+  if (typeof window.Razorpay === 'function') {
+    return Promise.resolve(true);
+  }
+  if (razorpayWebScriptPromise) {
+    return razorpayWebScriptPromise;
+  }
+
+  razorpayWebScriptPromise = new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${RAZORPAY_WEB_SCRIPT_URL}"]`);
+    let settled = false;
+    const timeoutId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      razorpayWebScriptPromise = null;
+      reject(new Error('Timed out loading Razorpay checkout script. Please check your connection and try again.'));
+    }, 15000);
+
+    const onSuccess = () => {
+      if (settled) return;
+      if (typeof window.Razorpay === 'function') {
+        settled = true;
+        clearTimeout(timeoutId);
+        resolve(true);
+      } else {
+        settled = true;
+        clearTimeout(timeoutId);
+        razorpayWebScriptPromise = null;
+        reject(new Error('Razorpay checkout script loaded, but window.Razorpay is unavailable.'));
+      }
+    };
+
+    const onFail = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      razorpayWebScriptPromise = null;
+      reject(new Error('Failed to load Razorpay checkout script. Please check your internet connection or ad blocker.'));
+    };
+
+    if (existing) {
+      if (typeof window.Razorpay === 'function') {
+        onSuccess();
+        return;
+      }
+      existing.addEventListener('load', onSuccess, { once: true });
+      existing.addEventListener('error', onFail, { once: true });
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = RAZORPAY_WEB_SCRIPT_URL;
+    script.async = true;
+    script.onload = onSuccess;
+    script.onerror = onFail;
+    document.head.appendChild(script);
+  });
+
+  return razorpayWebScriptPromise;
+}
+
+export async function openRazorpayWebCheckout(options) {
+  await loadRazorpayWebCheckout();
+  if (typeof window === 'undefined' || typeof window.Razorpay !== 'function') {
+    throw new Error('Razorpay Web Checkout is unavailable.');
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let lastFailure = null;
+
+    try {
+      const rzp = new window.Razorpay({
+        key: options.key,
+        amount: options.amount,
+        currency: options.currency || 'INR',
+        name: options.name || 'Abhyas Tracker',
+        description: options.description || 'Abhyas Premium Subscription',
+        image: options.image,
+        order_id: options.order_id,
+        prefill: options.prefill || {},
+        theme: options.theme || { color: '#0D9488' },
+        handler: (response) => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            razorpay_payment_id: response?.razorpay_payment_id || '',
+            razorpay_order_id: response?.razorpay_order_id || options.order_id,
+            razorpay_signature: response?.razorpay_signature || ''
+          });
+        },
+        modal: {
+          ondismiss: () => {
+            if (settled) return;
+            settled = true;
+            if (lastFailure) {
+              reject({
+                code: 1,
+                description:
+                  lastFailure.description ||
+                  lastFailure.reason ||
+                  'Payment failed in Razorpay checkout.',
+                error: lastFailure
+              });
+            } else {
+              reject({
+                code: 0,
+                cancelled: true,
+                description: 'You cancelled the Razorpay checkout.'
+              });
+            }
+          }
+        }
+      });
+
+      if (typeof rzp.on === 'function') {
+        rzp.on('payment.failed', (resp) => {
+          lastFailure = resp?.error || { description: 'Payment failed' };
+        });
+      }
+
+      rzp.open();
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    }
+  });
 }
 
 // Safe dictionary for known English-to-Marathi feature translations.
@@ -321,19 +460,20 @@ export default function ProSubscriptionScreen({
   // Active Subscription State
   const [isPremiumActive, setIsPremiumActive] = useState(
     user?.subscriptionTier === 'pro' ||
-      user?.subscriptionTier === 'premium' ||
-      Boolean(user?.subscriptionExpiresAt)
+    user?.subscriptionTier === 'premium' ||
+    Boolean(user?.subscriptionExpiresAt)
   );
   const [activePlanName, setActivePlanName] = useState(
     user?.subscriptionPlan || 'Premium Officer All-Access'
   );
   const [expiryDate, setExpiryDate] = useState(user?.subscriptionExpiresAt || null);
 
-  // Dynamic Plans State from MongoDB Atlas (with authoritative fallback active plans)
+  // Dynamic Plans State from MongoDB Atlas
+  const hasInitialPlans = Array.isArray(initialPlans) && initialPlans.length > 0;
   const [plansList, setPlansList] = useState(
-    Array.isArray(initialPlans) && initialPlans.length > 0 ? initialPlans : FALLBACK_ACTIVE_PLANS
+    hasInitialPlans ? initialPlans : []
   );
-  const [loadingPlans, setLoadingPlans] = useState(false);
+  const [loadingPlans, setLoadingPlans] = useState(!hasInitialPlans);
   const [plansError, setPlansError] = useState(null);
 
   // Selected Plan for checkout: defaults to 'plan_premium'
@@ -356,6 +496,10 @@ export default function ProSubscriptionScreen({
   // Modals & Sheets
   const [checkoutModalVisible, setCheckoutModalVisible] = useState(false);
   const [paymentProcessing, setPaymentProcessing] = useState(false);
+  const [paymentStage, setPaymentStage] = useState('');
+  const [checkoutError, setCheckoutError] = useState(null);
+  const paymentInFlightRef = useRef(false);
+  const loadingSubDataRef = useRef(false);
   const [successModalVisible, setSuccessModalVisible] = useState(false);
   const [manageModalVisible, setManageModalVisible] = useState(false);
   const [termsModalVisible, setTermsModalVisible] = useState(false);
@@ -422,8 +566,8 @@ export default function ProSubscriptionScreen({
     }
     let token = null;
     try {
-      token = await AsyncStorage.getItem('@abhyas_token');
-    } catch {}
+      token = (await AsyncStorage.getItem('abhyasToken')) || (await AsyncStorage.getItem('@abhyas_token'));
+    } catch { }
     const res = await smartApiFetch(route, {
       method,
       headers: {
@@ -434,42 +578,56 @@ export default function ProSubscriptionScreen({
     });
     let data = {};
     const text = await res.text();
+    const isHtml = typeof text === 'string' && (text.trim().startsWith('<') || text.trim().startsWith('<!DOCTYPE'));
+    if (!res.ok) {
+      if (!isHtml) {
+        try { data = JSON.parse(text); } catch { }
+      }
+      throw new Error(data.error || (res.status === 404 ? 'Resource not found' : `Request failed with status ${res.status}`));
+    }
+    if (isHtml) {
+      throw new Error('Invalid server response format');
+    }
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
-      data = { error: res.ok ? text : (res.status === 404 ? 'Resource not found' : `HTTP ${res.status}`) };
-    }
-    if (!res.ok) {
-      throw new Error(data.error || (res.status === 404 ? 'Resource not found' : `Request failed with status ${res.status}`));
+      data = {};
     }
     return data;
   };
 
   // Load authoritative subscription status & dynamic plans from backend
   const loadSubscriptionData = async () => {
+    if (loadingSubDataRef.current) return;
+    loadingSubDataRef.current = true;
     try {
       // 1. Fetch dynamic plans from MongoDB Atlas
       if (plansList.length === 0) setLoadingPlans(true);
       setPlansError(null);
       try {
         const plansRes = await apiCall('/premium/plans');
-        if (plansRes && Array.isArray(plansRes.plans) && plansRes.plans.length > 0) {
+        if (plansRes && Array.isArray(plansRes.plans)) {
           setPlansList(plansRes.plans);
-          setSelectedPlanId((prev) => {
-            const exists = plansRes.plans.some((p) => p.id === prev);
-            if (exists) return prev;
-            const pref =
-              plansRes.plans.find((p) => p.id === 'plan_premium') ||
-              plansRes.plans.find((p) => (p.category || '').toLowerCase() === 'premium') ||
-              plansRes.plans[0];
-            return pref ? pref.id : prev;
-          });
+          setPlansError(null);
+          if (plansRes.plans.length > 0) {
+            setSelectedPlanId((prev) => {
+              const exists = plansRes.plans.some((p) => p.id === prev);
+              if (exists) return prev;
+              const pref =
+                plansRes.plans.find((p) => p.id === 'plan_premium') ||
+                plansRes.plans.find((p) => (p.category || '').toLowerCase() === 'premium') ||
+                plansRes.plans[0];
+              return pref ? pref.id : prev;
+            });
+          }
         } else {
-          setPlansList((prev) => (prev && prev.length > 0 ? prev : FALLBACK_ACTIVE_PLANS));
+          throw new Error('Unexpected response format while loading subscription plans.');
         }
       } catch (pErr) {
-        console.warn('Fetch plans notice, using catalogue plans:', pErr?.message);
-        setPlansList((prev) => (prev && prev.length > 0 ? prev : FALLBACK_ACTIVE_PLANS));
+        console.warn('Failed to load subscription plans:', pErr?.message);
+        if (!hasInitialPlans) {
+          setPlansError(pErr?.message || 'Unable to load subscription plans from the server.');
+        }
       } finally {
         setLoadingPlans(false);
       }
@@ -521,6 +679,8 @@ export default function ProSubscriptionScreen({
       }
     } catch (err) {
       console.warn('Load subscription data notice:', err?.message);
+    } finally {
+      loadingSubDataRef.current = false;
     }
   };
 
@@ -528,7 +688,7 @@ export default function ProSubscriptionScreen({
     setIsRefreshing(true);
     try {
       if (onRefresh) {
-        await onRefresh().catch(() => {});
+        await onRefresh().catch(() => { });
       }
       await loadSubscriptionData();
     } catch (e) {
@@ -552,7 +712,7 @@ export default function ProSubscriptionScreen({
             setExpiryDate(parsed.expiresAtFormatted || parsed.expiresAt);
           }
         }
-      } catch {}
+      } catch { }
 
       if (isMounted) {
         await loadSubscriptionData();
@@ -692,20 +852,35 @@ export default function ProSubscriptionScreen({
       return;
     }
     setSelectedPlanId(planId);
+    setCheckoutError(null);
     setCheckoutModalVisible(true);
   };
 
-  // Confirm and Activate Subscription via Payment Gateway
+  // Confirm and Activate Subscription via Razorpay (Web Standard Checkout + Android Native SDK)
   const handleConfirmPayment = async () => {
-    if (!selectedPlan) {
-      Alert.alert(
-        lang === 'mr' ? 'त्रुटी' : 'Error',
-        lang === 'mr' ? 'कृपया एक वैध सबस्क्रिप्शन प्लॅन निवडा.' : 'Please select a valid subscription plan.'
-      );
+    if (paymentInFlightRef.current || paymentProcessing) {
       return;
     }
 
+    if (!selectedPlan) {
+      const msg = 'Please select a valid subscription plan.';
+      setCheckoutError({ title: 'Invalid Plan', message: msg, cancelled: false });
+      if (Platform.OS !== 'web') Alert.alert('Error', msg);
+      return;
+    }
+
+    const isWeb = Platform.OS === 'web';
+    if (!isWeb && !RazorpayCheckout) {
+      const msg = 'Razorpay checkout native module is unavailable on this device. Please use the Android release APK build.';
+      setCheckoutError({ title: 'Razorpay Checkout Unavailable', message: msg, cancelled: false });
+      Alert.alert('Razorpay Checkout Unavailable', msg);
+      return;
+    }
+
+    paymentInFlightRef.current = true;
     setPaymentProcessing(true);
+    setCheckoutError(null);
+    setPaymentStage(lang === 'mr' ? 'ऑर्डर तयार करत आहोत...' : 'Creating secure Razorpay order...');
 
     try {
       // 1. Initiate order creation on backend with authoritative MongoDB plan ID
@@ -716,191 +891,112 @@ export default function ProSubscriptionScreen({
           ...(selectedPlan.offerApplied?.id ? { offerId: selectedPlan.offerApplied.id } : {})
         });
       } catch (orderErr) {
-        console.warn('API create order notice, using fallback simulation:', orderErr?.message);
-      }
-
-      // If backend order was generated
-      const effectiveOrder = orderData?.order || orderData;
-      if (effectiveOrder && effectiveOrder.orderId) {
-        // Native Razorpay Checkout (when live provider is active and native module loaded)
-        if (effectiveOrder.provider === 'razorpay' && RazorpayCheckout && Platform.OS !== 'web') {
-          const rzpKey = effectiveOrder.keyId || process.env.EXPO_PUBLIC_RAZORPAY_KEY_ID || '';
-          const rzpOptions = {
-            description: selectedPlan.description || selectedPlan.title || 'Abhyas Premium Subscription',
-            image: 'https://raw.githubusercontent.com/aparaitechAk-SoftwareTeam/MPSC-UPSC-STUDY-HOURS/main/assets/icon.png',
-            currency: effectiveOrder.currency || 'INR',
-            key: rzpKey,
-            amount: effectiveOrder.amount, // in paise
-            name: 'Abhyas Tracker',
-            order_id: effectiveOrder.orderId,
-            prefill: {
-              email: user?.email || '',
-              contact: user?.phone || '',
-              name: user?.name || ''
-            },
-            theme: { color: colors.teal || '#0D9488' }
-          };
-
-          try {
-            const checkoutResult = await RazorpayCheckout.open(rzpOptions);
-            const verifyData = await apiCall('/premium/verify-payment', 'POST', {
-              orderId: checkoutResult.razorpay_order_id || effectiveOrder.orderId,
-              paymentId: checkoutResult.razorpay_payment_id,
-              signature: checkoutResult.razorpay_signature,
-              paymentMethod: 'razorpay'
-            });
-
-            if (!verifyData.success) {
-              setPaymentProcessing(false);
-              Alert.alert(
-                lang === 'mr' ? 'पेमेंट अयशस्वी' : 'Payment Failed',
-                verifyData.failureReason || (lang === 'mr' ? 'पेमेंट प्रक्रिया पूर्ण होऊ शकली नाही.' : 'Payment was not successful or was declined.')
-              );
-              return;
-            }
-
-            const activeSub = verifyData.subscription || {};
-            const expiryFormatted = activeSub.expiryDate
-              ? new Date(activeSub.expiryDate).toLocaleDateString(
-                  lang === 'mr' ? 'mr-IN' : 'en-IN',
-                  { day: 'numeric', month: 'short', year: 'numeric' }
-                )
-              : '1 Year';
-
-            setIsPremiumActive(true);
-            setActivePlanName(activeSub.planName || selectedPlan.title);
-            setExpiryDate(expiryFormatted);
-
-            const record = {
-              tier: (selectedPlan.categoryRaw || 'premium').toLowerCase(),
-              planId: selectedPlan.id,
-              planName: activeSub.planName || selectedPlan.title,
-              amountPaid: Math.round((effectiveOrder.amount || selectedPlan.amount || 0) / 100),
-              currency: effectiveOrder.currency || selectedPlan.currency || 'INR',
-              subscribedAt: new Date().toISOString(),
-              expiresAt: activeSub.expiryDate || new Date(Date.now() + (selectedPlan.durationDays || 30) * 24 * 60 * 60 * 1000).toISOString(),
-              expiresAtFormatted: expiryFormatted
-            };
-            await AsyncStorage.setItem('@abhyas_pro_subscription', JSON.stringify(record));
-
-            if (onUpdateUser) {
-              onUpdateUser({
-                subscriptionTier: 'premium',
-                subscriptionPlan: activeSub.planName || selectedPlan.title,
-                subscriptionExpiresAt: expiryFormatted
-              });
-            }
-
-            setPaymentProcessing(false);
-            setCheckoutModalVisible(false);
-            setSuccessModalVisible(true);
-            return;
-          } catch (checkoutErr) {
-            setPaymentProcessing(false);
-            const isDismissed = checkoutErr?.code === 0 || checkoutErr?.code === 2;
-            Alert.alert(
-              lang === 'mr' ? (isDismissed ? 'पेमेंट रद्द केले' : 'पेमेंट अयशस्वी') : (isDismissed ? 'Payment Cancelled' : 'Payment Failed'),
-              isDismissed
-                ? (lang === 'mr' ? 'आपण पेमेंट प्रक्रिया रद्द केली आहे.' : 'Payment checkout was cancelled.')
-                : (checkoutErr?.description || checkoutErr?.message || 'Payment could not be completed.')
-            );
-            return;
-          }
-        }
-
-        // Determine paymentMethod from active checkout tab
-        let effectiveMethod = 'upi_qr';
-        if (checkoutTab === 'qr') effectiveMethod = 'upi_qr';
-        else if (checkoutTab === 'upi_id') effectiveMethod = upiIdInput ? `upi_id:${upiIdInput.trim()}` : 'upi_id';
-        else if (checkoutTab === 'card') effectiveMethod = `${cardBrand.toLowerCase()}_card`;
-        else if (checkoutTab === 'netbanking') effectiveMethod = `netbanking_${selectedBank}`;
-        else if (checkoutTab === 'wallet') effectiveMethod = `wallet_${selectedWallet}`;
-
-        // Standard / Mock Gateway Verification
-        try {
-          const verifyData = await apiCall('/premium/verify-payment', 'POST', {
-            orderId: effectiveOrder.orderId,
-            paymentId: effectiveOrder.paymentId,
-            simulatedResult: simulationMode, // 'success' | 'failed' | 'cancelled' | 'expired' | 'pending'
-            paymentMethod: effectiveMethod
-          });
-
-          if (!verifyData.success) {
-            setPaymentProcessing(false);
-            Alert.alert(
-              lang === 'mr' ? 'पेमेंट अयशस्वी' : 'Payment Failed',
-              verifyData.failureReason || (lang === 'mr' ? 'पेमेंट प्रक्रिया पूर्ण होऊ शकली नाही.' : 'Payment was not successful or was declined.')
-            );
-            return;
-          }
-
-          // Payment Success!
-          const activeSub = verifyData.subscription || {};
-          const expiryFormatted = activeSub.expiryDate
-            ? new Date(activeSub.expiryDate).toLocaleDateString(
-                lang === 'mr' ? 'mr-IN' : 'en-IN',
-                { day: 'numeric', month: 'short', year: 'numeric' }
-              )
-            : '1 Year';
-
-          setIsPremiumActive(true);
-          setActivePlanName(activeSub.planName || selectedPlan.title);
-          setExpiryDate(expiryFormatted);
-          setSubscriptionStatus('active');
-
-          const record = {
-            tier: (selectedPlan.categoryRaw || 'premium').toLowerCase(),
-            planId: selectedPlan.id,
-            planName: activeSub.planName || selectedPlan.title,
-            amountPaid: Math.round((effectiveOrder.amount || selectedPlan.amount || 0) / 100),
-            currency: effectiveOrder.currency || selectedPlan.currency || 'INR',
-            subscribedAt: new Date().toISOString(),
-            expiresAt: activeSub.expiryDate || new Date(Date.now() + (selectedPlan.durationDays || 30) * 24 * 60 * 60 * 1000).toISOString(),
-            expiresAtFormatted: expiryFormatted
-          };
-          await AsyncStorage.setItem('@abhyas_pro_subscription', JSON.stringify(record));
-
-          if (onUpdateUser) {
-            onUpdateUser({
-              subscriptionTier: 'premium',
-              subscriptionPlan: activeSub.planName || selectedPlan.title,
-              subscriptionExpiresAt: expiryFormatted,
-              subscriptionStatus: 'active'
-            });
-          }
-
-          await loadSubscriptionData();
-
-          setPaymentProcessing(false);
-          setCheckoutModalVisible(false);
-          setSuccessModalVisible(true);
-          return;
-        } catch (verifyErr) {
-          setPaymentProcessing(false);
-          Alert.alert(
-            lang === 'mr' ? 'पेमेंट अयशस्वी' : 'Payment Failed',
-            verifyErr.message || (lang === 'mr' ? 'पेमेंट पडताळणी अयशस्वी झाली.' : 'Payment verification failed.')
-          );
-          return;
-        }
-      }
-
-      // Offline Simulation / Fallback Flow
-      if (simulationMode === 'failed' || simulationMode === 'cancelled') {
-        setPaymentProcessing(false);
-        Alert.alert(
-          lang === 'mr' ? 'पेमेंट अयशस्वी' : 'Payment Failed',
-          simulationMode === 'cancelled'
-            ? (lang === 'mr' ? 'पेमेंट रद्द करण्यात आले.' : 'Payment was cancelled by user.')
-            : (lang === 'mr' ? 'बँकेने व्यवहार नाकारला (अपुरा निधी).' : 'Bank declined transaction (insufficient funds).')
+        console.warn('API create order failed:', orderErr?.message);
+        throw new Error(
+          orderErr?.message || 'Unable to create payment order. Please try again later.'
         );
-        return;
       }
 
-      const expDate = new Date();
-      expDate.setDate(expDate.getDate() + (selectedPlan.durationDays || 30));
-      const expiryIso = expDate.toISOString();
-      const expiryFormatted = expDate.toLocaleDateString(
+      const effectiveOrder = orderData?.order || orderData;
+
+      if (
+        !effectiveOrder?.orderId ||
+        effectiveOrder.provider !== 'razorpay'
+      ) {
+        throw new Error('The backend did not return a valid Razorpay order.');
+      }
+
+      const rzpKey =
+        effectiveOrder.keyId ||
+        process.env.EXPO_PUBLIC_RAZORPAY_KEY_ID ||
+        '';
+
+      if (!rzpKey) {
+        throw new Error('Razorpay key ID is missing. Check the server configuration.');
+      }
+
+      const amountInPaise = Math.round(Number(effectiveOrder.amount));
+      if (!Number.isFinite(amountInPaise) || amountInPaise <= 0) {
+        throw new Error('The backend returned an invalid order amount.');
+      }
+
+      const rzpOptions = {
+        description:
+          selectedPlan.description ||
+          selectedPlan.title ||
+          'Abhyas Premium Subscription',
+        image: 'https://raw.githubusercontent.com/aparaitechAk-SoftwareTeam/MPSC-UPSC-STUDY-HOURS/main/assets/icon.png',
+        currency: effectiveOrder.currency || 'INR',
+        key: rzpKey,
+        amount: amountInPaise,
+        name: 'Abhyas Tracker',
+        order_id: effectiveOrder.orderId,
+        prefill: {
+          email: user?.email || '',
+          contact: user?.phone || '',
+          name: user?.name || ''
+        },
+        theme: { color: colors.teal || '#0D9488' }
+      };
+
+      // 2. Open platform-appropriate Razorpay Checkout (Standard Checkout on Web, native SDK on Android).
+      setPaymentStage(
+        isWeb
+          ? (lang === 'mr' ? 'Razorpay वेब चेकआउट उघडत आहे...' : 'Opening Razorpay web checkout...')
+          : (lang === 'mr' ? 'Razorpay चेकआउट उघडत आहे...' : 'Opening Razorpay checkout...')
+      );
+
+      const checkoutResult = isWeb
+        ? await openRazorpayWebCheckout(rzpOptions)
+        : await RazorpayCheckout.open(rzpOptions);
+
+      if (!checkoutResult?.razorpay_payment_id || !checkoutResult?.razorpay_signature) {
+        throw new Error('Incomplete Razorpay payment response received.');
+      }
+
+      // 3. Verify the payment signature and capture status on the backend.
+      setPaymentStage(lang === 'mr' ? 'पेमेंट पडताळणी सुरू आहे...' : 'Verifying payment with server...');
+      const verifyData = await apiCall('/premium/verify-payment', 'POST', {
+        orderId:
+          checkoutResult.razorpay_order_id || effectiveOrder.orderId,
+        paymentId: checkoutResult.razorpay_payment_id,
+        signature: checkoutResult.razorpay_signature,
+        paymentMethod: 'razorpay'
+      });
+
+      if (!verifyData?.success) {
+        throw new Error(
+          verifyData?.failureReason || 'Payment verification failed.'
+        );
+      }
+
+      // 4. Activate Premium only after successful backend verification.
+      const activeSub = verifyData.subscription;
+
+      if (
+        !activeSub ||
+        activeSub.status !== 'active' ||
+        !activeSub.expiryDate
+      ) {
+        throw new Error(
+          'Payment was verified, but the backend did not return a valid active subscription. Please contact support before retrying payment.'
+        );
+      }
+
+      const parsedExpiryDate = new Date(activeSub.expiryDate);
+
+      if (
+        Number.isNaN(parsedExpiryDate.getTime()) ||
+        parsedExpiryDate.getTime() <= Date.now()
+      ) {
+        throw new Error(
+          'The backend returned an invalid or expired subscription date. Please contact support.'
+        );
+      }
+
+      const expiryISO = parsedExpiryDate.toISOString();
+
+      const expiryFormatted = parsedExpiryDate.toLocaleDateString(
         lang === 'mr' ? 'mr-IN' : 'en-IN',
         { day: 'numeric', month: 'short', year: 'numeric' }
       );
@@ -908,40 +1004,59 @@ export default function ProSubscriptionScreen({
       const record = {
         tier: (selectedPlan.categoryRaw || 'premium').toLowerCase(),
         planId: selectedPlan.id,
-        planName: selectedPlan.title,
-        amountPaid: selectedPlan.price || 0,
-        currency: 'INR',
+        planName: activeSub.planName || selectedPlan.title,
+        amountPaid: Math.round(
+          (effectiveOrder.amount || selectedPlan.amount || 0) / 100
+        ),
+        currency: effectiveOrder.currency || 'INR',
         subscribedAt: new Date().toISOString(),
-        expiresAt: expiryIso,
+        expiresAt: expiryISO,
         expiresAtFormatted: expiryFormatted
       };
 
-      await AsyncStorage.setItem('@abhyas_pro_subscription', JSON.stringify(record));
+      await AsyncStorage.setItem(
+        '@abhyas_pro_subscription',
+        JSON.stringify(record)
+      );
 
       setIsPremiumActive(true);
-      setActivePlanName(selectedPlan.title);
+      setActivePlanName(activeSub.planName || selectedPlan.title);
       setExpiryDate(expiryFormatted);
+      setSubscriptionStatus('active');
 
       if (onUpdateUser) {
         onUpdateUser({
           subscriptionTier: 'premium',
-          subscriptionPlan: selectedPlan.title,
-          subscriptionExpiresAt: expiryFormatted
+          subscriptionPlan: activeSub.planName || selectedPlan.title,
+          subscriptionExpiresAt: expiryISO,
+          subscriptionStatus: 'active'
         });
       }
 
-      setPaymentProcessing(false);
+      await loadSubscriptionData();
+
+      setCheckoutError(null);
       setCheckoutModalVisible(false);
       setSuccessModalVisible(true);
-    } catch (e) {
+    } catch (error) {
+      const cancelled = Boolean(error?.cancelled || error?.code === 0 || error?.code === 2);
+      const errTitle = cancelled ? 'Payment Cancelled' : 'Payment Failed';
+      const errMessage = cancelled
+        ? 'You cancelled the Razorpay checkout.'
+        : error?.description ||
+        error?.message ||
+        'Payment could not be completed or verified.';
+
+      setCheckoutError({ title: errTitle, message: errMessage, cancelled });
+      if (Platform.OS !== 'web') {
+        Alert.alert(errTitle, errMessage);
+      }
+    } finally {
+      paymentInFlightRef.current = false;
       setPaymentProcessing(false);
-      Alert.alert(
-        lang === 'mr' ? 'त्रुटी' : 'Error',
-        e?.message || (lang === 'mr' ? 'पेमेंट प्रक्रिया पूर्ण करता आली नाही. कृपया पुन्हा प्रयत्न करा.' : 'Payment failed. Please try again.')
-      );
+      setPaymentStage('');
     }
   };
-
   // Open Payment History Modal
   const handleOpenPaymentHistory = async () => {
     setLoadingHistory(true);
@@ -1459,8 +1574,8 @@ export default function ProSubscriptionScreen({
                       activeSubDetails?.status === 'cancellation_scheduled'
                         ? '#F59E0B'
                         : activeSubDetails?.grantedBy === 'complimentary'
-                        ? '#8B5CF6'
-                        : '#10B981',
+                          ? '#8B5CF6'
+                          : '#10B981',
                     paddingHorizontal: 9,
                     paddingVertical: 4,
                     borderRadius: 12,
@@ -1473,8 +1588,8 @@ export default function ProSubscriptionScreen({
                       activeSubDetails?.status === 'cancellation_scheduled'
                         ? 'time-outline'
                         : activeSubDetails?.grantedBy === 'complimentary'
-                        ? 'gift-outline'
-                        : 'shield-checkmark'
+                          ? 'gift-outline'
+                          : 'shield-checkmark'
                     }
                     size={13}
                     color="#FFFFFF"
@@ -1484,8 +1599,8 @@ export default function ProSubscriptionScreen({
                     {activeSubDetails?.status === 'cancellation_scheduled'
                       ? (lang === 'mr' ? 'नूतनीकरण बंद (सक्रिय)' : 'CANCELLATION SCHEDULED')
                       : activeSubDetails?.grantedBy === 'complimentary'
-                      ? (lang === 'mr' ? 'मोफत शिष्यवृत्ती' : 'COMPLIMENTARY')
-                      : (lang === 'mr' ? 'सक्रिय वर्गणी' : 'ACTIVE')}
+                        ? (lang === 'mr' ? 'मोफत शिष्यवृत्ती' : 'COMPLIMENTARY')
+                        : (lang === 'mr' ? 'सक्रिय वर्गणी' : 'ACTIVE')}
                   </Text>
                 </View>
 
@@ -1976,7 +2091,10 @@ export default function ProSubscriptionScreen({
         <TouchableOpacity
           style={[styles.prominentUpgradeBtn, { backgroundColor: colors.blue }]}
           activeOpacity={0.85}
-          onPress={() => setCheckoutModalVisible(true)}
+          onPress={() => {
+            setCheckoutError(null);
+            setCheckoutModalVisible(true);
+          }}
         >
           <View style={styles.upgradeBtnInner}>
             <View style={{ flex: 1 }}>
@@ -2250,33 +2368,17 @@ export default function ProSubscriptionScreen({
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 520 }}>
-              {/* Prominent Test Mode Banner */}
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  backgroundColor: isDark ? '#1E293B' : '#FEF3C7',
-                  borderWidth: 1,
-                  borderColor: '#F59E0B',
-                  borderRadius: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 7,
-                  marginBottom: 12
-                }}
-              >
-                <Ionicons name="flask" size={16} color="#D97706" style={{ marginRight: 6 }} />
-                <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 11, fontWeight: '800', color: '#B45309' }}>
-                    {lang === 'mr' ? 'चाचणी मोड – सिम्युलेटेड पेमेंट गेटवे' : 'TEST MODE – SIMULATED PAYMENT GATEWAY'}
-                  </Text>
-                  <Text style={{ fontSize: 10, color: isDark ? '#CBD5E1' : '#78350F' }}>
-                    {lang === 'mr' ? 'कोणत्याही प्रत्यक्ष बँक खात्यातून पैसे कपात होणार नाहीत.' : 'Simulated environment. No real funds will be deducted.'}
-                  </Text>
-                </View>
-              </View>
-
               {/* Order Summary Card */}
-              <View style={[styles.orderSummaryCard, { backgroundColor: isDark ? '#111A22' : '#F8FAFC', borderColor: colors.border, marginBottom: 12 }]}>
+              <View
+                style={[
+                  styles.orderSummaryCard,
+                  {
+                    backgroundColor: isDark ? '#111A22' : '#F8FAFC',
+                    borderColor: colors.border,
+                    marginBottom: 14
+                  }
+                ]}
+              >
                 <View style={styles.summaryRow}>
                   <Text style={[styles.summaryLabel, { color: colors.muted }]}>
                     {t('selectedPlan', 'Selected Plan')}
@@ -2330,430 +2432,113 @@ export default function ProSubscriptionScreen({
                 </View>
               </View>
 
-              {/* Payment Method Selector Tabs */}
-              <Text style={{ fontSize: 12, fontWeight: '700', color: colors.text, marginBottom: 6 }}>
-                {lang === 'mr' ? 'पेमेंट पद्धत निवडा' : 'Select Payment Method'}:
-              </Text>
-
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
-                {[
-                  { id: 'qr', label: 'UPI QR', icon: 'qr-code' },
-                  { id: 'upi_id', label: 'UPI ID', icon: 'at' },
-                  { id: 'card', label: 'Card', icon: 'card-outline' },
-                  { id: 'netbanking', label: 'Net Banking', icon: 'business-outline' },
-                  { id: 'wallet', label: 'Wallets', icon: 'wallet-outline' }
-                ].map((tab) => (
-                  <TouchableOpacity
-                    key={tab.id}
-                    onPress={() => setCheckoutTab(tab.id)}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      paddingHorizontal: 12,
-                      paddingVertical: 7,
-                      borderRadius: 10,
-                      borderWidth: 1.5,
-                      borderColor: checkoutTab === tab.id ? colors.blue : colors.border,
-                      backgroundColor: checkoutTab === tab.id ? (isDark ? '#1E3A5F' : '#EFF6FF') : (isDark ? '#111A22' : '#FFFFFF'),
-                      marginRight: 8
-                    }}
-                  >
-                    <Ionicons
-                      name={tab.icon}
-                      size={14}
-                      color={checkoutTab === tab.id ? colors.blue : colors.muted}
-                      style={{ marginRight: 5 }}
-                    />
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        fontWeight: '700',
-                        color: checkoutTab === tab.id ? colors.blue : colors.text
-                      }}
-                    >
-                      {tab.label}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </ScrollView>
-
-              {/* Tab 1: UPI QR Simulation */}
-              {checkoutTab === 'qr' && (
-                <View
-                  style={{
-                    alignItems: 'center',
-                    padding: 14,
-                    backgroundColor: isDark ? '#111A22' : '#FFFFFF',
-                    borderRadius: 14,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    marginBottom: 12
-                  }}
-                >
-                  <Svg width={150} height={150} viewBox="0 0 160 160">
-                    <Rect width="160" height="160" fill="#FFFFFF" rx="8" />
-                    {/* Top-Left Finder */}
-                    <Rect x="12" y="12" width="38" height="38" fill="#0F172A" rx="4" />
-                    <Rect x="18" y="18" width="26" height="26" fill="#FFFFFF" rx="2" />
-                    <Rect x="24" y="24" width="14" height="14" fill="#0F172A" rx="2" />
-                    {/* Top-Right Finder */}
-                    <Rect x="110" y="12" width="38" height="38" fill="#0F172A" rx="4" />
-                    <Rect x="116" y="18" width="26" height="26" fill="#FFFFFF" rx="2" />
-                    <Rect x="122" y="24" width="14" height="14" fill="#0F172A" rx="2" />
-                    {/* Bottom-Left Finder */}
-                    <Rect x="12" y="110" width="38" height="38" fill="#0F172A" rx="4" />
-                    <Rect x="18" y="116" width="26" height="26" fill="#FFFFFF" rx="2" />
-                    <Rect x="24" y="122" width="14" height="14" fill="#0F172A" rx="2" />
-                    {/* Pixels Matrix */}
-                    <Rect x="60" y="14" width="8" height="8" fill="#0F172A" />
-                    <Rect x="76" y="14" width="16" height="8" fill="#0F172A" />
-                    <Rect x="68" y="30" width="8" height="16" fill="#0F172A" />
-                    <Rect x="86" y="30" width="8" height="8" fill="#0F172A" />
-                    <Rect x="60" y="54" width="40" height="8" fill="#0F172A" />
-                    <Rect x="14" y="60" width="40" height="8" fill="#0F172A" />
-                    <Rect x="108" y="60" width="40" height="8" fill="#0F172A" />
-                    <Rect x="60" y="70" width="12" height="20" fill="#0F172A" />
-                    <Rect x="86" y="70" width="12" height="20" fill="#0F172A" />
-                    <Rect x="60" y="98" width="40" height="8" fill="#0F172A" />
-                    <Rect x="110" y="110" width="14" height="14" fill="#0F172A" />
-                    <Rect x="132" y="110" width="14" height="14" fill="#0F172A" />
-                    <Rect x="110" y="132" width="38" height="8" fill="#0F172A" />
-                    <Rect x="60" y="120" width="14" height="20" fill="#0F172A" />
-                    <Rect x="84" y="120" width="14" height="20" fill="#0F172A" />
-                  </Svg>
-
-                  <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 10 }}>
-                    <Ionicons name="time-outline" size={15} color="#EF4444" style={{ marginRight: 4 }} />
-                    <Text style={{ fontSize: 13, fontWeight: '800', color: '#EF4444' }}>
-                      {lang === 'mr' ? 'QR कोड वैधता' : 'QR Expires in'}: {Math.floor(qrCountdown / 60)}:{(qrCountdown % 60).toString().padStart(2, '0')}
-                    </Text>
-                  </View>
-
-                  <Text style={{ fontSize: 11, color: colors.muted, marginTop: 4 }}>
-                    UPI ID: abhyas.tracker@icici
-                  </Text>
-                  <Text style={{ fontSize: 10, color: colors.muted, marginTop: 2, textAlign: 'center' }}>
-                    {lang === 'mr' ? 'कोणत्याही UPI ॲपवरून (GPay, PhonePe, Paytm) स्कॅन करा' : 'Scan with GPay, PhonePe, Paytm or BHIM UPI'}
-                  </Text>
-                </View>
-              )}
-
-              {/* Tab 2: UPI ID Simulation */}
-              {checkoutTab === 'upi_id' && (
-                <View
-                  style={{
-                    padding: 12,
-                    backgroundColor: isDark ? '#111A22' : '#FFFFFF',
-                    borderRadius: 14,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    marginBottom: 12
-                  }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, marginBottom: 6 }}>
-                    {lang === 'mr' ? 'आपला UPI ID प्रविष्ट करा' : 'Enter UPI ID / VPA'}:
-                  </Text>
-                  <TextInput
-                    value={upiIdInput}
-                    onChangeText={setUpiIdInput}
-                    placeholder="e.g. aspirant@okhdfcbank"
-                    placeholderTextColor={colors.muted}
-                    style={{
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      borderRadius: 10,
-                      paddingHorizontal: 12,
-                      paddingVertical: 9,
-                      fontSize: 13,
-                      color: colors.text,
-                      backgroundColor: isDark ? '#1E293B' : '#F8FAFC',
-                      marginBottom: 8
-                    }}
-                  />
-                  {/* Quick Chips */}
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                    {['@okhdfcbank', '@okaxis', '@paytm', '@ybl'].map((chip) => (
-                      <TouchableOpacity
-                        key={chip}
-                        onPress={() => setUpiIdInput((prev) => (prev.split('@')[0] || 'aspirant') + chip)}
-                        style={{
-                          backgroundColor: isDark ? '#1E293B' : '#F1F5F9',
-                          paddingHorizontal: 8,
-                          paddingVertical: 3,
-                          borderRadius: 8,
-                          borderWidth: 1,
-                          borderColor: colors.border
-                        }}
-                      >
-                        <Text style={{ fontSize: 10, color: colors.blue, fontWeight: '700' }}>{chip}</Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                </View>
-              )}
-
-              {/* Tab 3: Card Form Simulation */}
-              {checkoutTab === 'card' && (
-                <View
-                  style={{
-                    padding: 12,
-                    backgroundColor: isDark ? '#111A22' : '#FFFFFF',
-                    borderRadius: 14,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    marginBottom: 12
-                  }}
-                >
-                  {/* Card Number & Brand Badge */}
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                    <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text }}>
-                      {lang === 'mr' ? 'कार्ड क्रमांक' : 'Card Number'}:
-                    </Text>
-                    <View style={{ backgroundColor: '#2563EB', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
-                      <Text style={{ fontSize: 9, fontWeight: '900', color: '#FFFFFF' }}>{cardBrand}</Text>
-                    </View>
-                  </View>
-                  <TextInput
-                    value={cardNumber}
-                    onChangeText={handleCardNumberChange}
-                    keyboardType="numeric"
-                    maxLength={19}
-                    placeholder="4532 8820 1902 4431"
-                    placeholderTextColor={colors.muted}
-                    style={{
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      borderRadius: 10,
-                      paddingHorizontal: 12,
-                      paddingVertical: 8,
-                      fontSize: 13,
-                      color: colors.text,
-                      backgroundColor: isDark ? '#1E293B' : '#F8FAFC',
-                      marginBottom: 8
-                    }}
-                  />
-
-                  {/* Cardholder Name */}
-                  <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, marginBottom: 4 }}>
-                    {lang === 'mr' ? 'कार्डधारकाचे नाव' : 'Cardholder Name'}:
-                  </Text>
-                  <TextInput
-                    value={cardHolder}
-                    onChangeText={setCardHolder}
-                    placeholder="Full Name"
-                    placeholderTextColor={colors.muted}
-                    style={{
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      borderRadius: 10,
-                      paddingHorizontal: 12,
-                      paddingVertical: 8,
-                      fontSize: 13,
-                      color: colors.text,
-                      backgroundColor: isDark ? '#1E293B' : '#F8FAFC',
-                      marginBottom: 8
-                    }}
-                  />
-
-                  {/* Expiry & CVV Row */}
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, marginBottom: 4 }}>
-                        {lang === 'mr' ? 'कालबाह्यता (MM/YY)' : 'Expiry (MM/YY)'}:
-                      </Text>
-                      <TextInput
-                        value={cardExpiry}
-                        onChangeText={handleExpiryChange}
-                        keyboardType="numeric"
-                        maxLength={5}
-                        placeholder="12/28"
-                        placeholderTextColor={colors.muted}
-                        style={{
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          borderRadius: 10,
-                          paddingHorizontal: 12,
-                          paddingVertical: 8,
-                          fontSize: 13,
-                          color: colors.text,
-                          backgroundColor: isDark ? '#1E293B' : '#F8FAFC'
-                        }}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, marginBottom: 4 }}>
-                        CVV:
-                      </Text>
-                      <TextInput
-                        value={cardCvv}
-                        onChangeText={(t) => setCardCvv(t.replace(/[^0-9]/g, '').slice(0, 3))}
-                        keyboardType="numeric"
-                        maxLength={3}
-                        secureTextEntry
-                        placeholder="•••"
-                        placeholderTextColor={colors.muted}
-                        style={{
-                          borderWidth: 1,
-                          borderColor: colors.border,
-                          borderRadius: 10,
-                          paddingHorizontal: 12,
-                          paddingVertical: 8,
-                          fontSize: 13,
-                          color: colors.text,
-                          backgroundColor: isDark ? '#1E293B' : '#F8FAFC'
-                        }}
-                      />
-                    </View>
-                  </View>
-
-                  <Text style={{ fontSize: 9.5, color: colors.muted, marginTop: 6, fontStyle: 'italic' }}>
-                    🔒 {lang === 'mr' ? 'चाचणी सिम्युलेशन: CVV व कार्ड तपशील कधीही साठवले जात नाहीत.' : 'Test Simulation: Full card numbers and CVV are never stored or transmitted.'}
-                  </Text>
-                </View>
-              )}
-
-              {/* Tab 4: Net Banking Simulation */}
-              {checkoutTab === 'netbanking' && (
-                <View
-                  style={{
-                    padding: 12,
-                    backgroundColor: isDark ? '#111A22' : '#FFFFFF',
-                    borderRadius: 14,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    marginBottom: 12
-                  }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, marginBottom: 8 }}>
-                    {lang === 'mr' ? 'बँक निवडा' : 'Select Bank'}:
-                  </Text>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                    {NET_BANKING_BANKS.map((b) => (
-                      <TouchableOpacity
-                        key={b.id}
-                        onPress={() => setSelectedBank(b.id)}
-                        style={{
-                          width: '48%',
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          paddingVertical: 8,
-                          paddingHorizontal: 10,
-                          borderRadius: 10,
-                          borderWidth: 1.5,
-                          borderColor: selectedBank === b.id ? colors.blue : colors.border,
-                          backgroundColor: selectedBank === b.id ? (isDark ? '#1E3A5F' : '#EFF6FF') : (isDark ? '#1E293B' : '#F8FAFC')
-                        }}
-                      >
-                        <Ionicons
-                          name={selectedBank === b.id ? 'checkmark-circle' : 'business-outline'}
-                          size={15}
-                          color={selectedBank === b.id ? colors.blue : colors.muted}
-                          style={{ marginRight: 6 }}
-                        />
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, flex: 1 }} numberOfLines={1}>
-                          {b.name}
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                </View>
-              )}
-
-              {/* Tab 5: Wallets Simulation */}
-              {checkoutTab === 'wallet' && (
-                <View
-                  style={{
-                    padding: 12,
-                    backgroundColor: isDark ? '#111A22' : '#FFFFFF',
-                    borderRadius: 14,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    marginBottom: 12
-                  }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: '700', color: colors.text, marginBottom: 8 }}>
-                    {lang === 'mr' ? 'वॉलेट निवडा' : 'Select Wallet'}:
-                  </Text>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
-                    {WALLET_PROVIDERS.map((w) => (
-                      <TouchableOpacity
-                        key={w.id}
-                        onPress={() => setSelectedWallet(w.id)}
-                        style={{
-                          width: '48%',
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          paddingVertical: 10,
-                          paddingHorizontal: 10,
-                          borderRadius: 10,
-                          borderWidth: 1.5,
-                          borderColor: selectedWallet === w.id ? colors.blue : colors.border,
-                          backgroundColor: selectedWallet === w.id ? (isDark ? '#1E3A5F' : '#EFF6FF') : (isDark ? '#1E293B' : '#F8FAFC')
-                        }}
-                      >
-                        <Ionicons
-                          name={selectedWallet === w.id ? 'checkmark-circle' : 'wallet-outline'}
-                          size={16}
-                          color={selectedWallet === w.id ? colors.blue : colors.muted}
-                          style={{ marginRight: 6 }}
-                        />
-                        <Text style={{ fontSize: 12, fontWeight: '700', color: colors.text }}>
-                          {w.name}
-                        </Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                </View>
-              )}
-
-              {/* Selectable Test Outcome Selector (5 Outcomes) */}
+              {/* Razorpay Checkout Information */}
               <View
                 style={{
-                  marginVertical: 8,
-                  padding: 10,
-                  borderRadius: 12,
-                  backgroundColor: isDark ? '#1E293B' : '#F1F5F9',
+                  padding: 16,
+                  borderRadius: 14,
                   borderWidth: 1,
-                  borderColor: colors.border
+                  borderColor: colors.border,
+                  backgroundColor: isDark ? '#111A22' : '#FFFFFF',
+                  marginBottom: 14
                 }}
               >
-                <Text style={{ fontSize: 10.5, fontWeight: 'bold', color: colors.muted, marginBottom: 6 }}>
-                  {lang === 'mr' ? 'पेमेंट चाचणी निकाल (Select Outcome for Test):' : 'Payment Test Outcome (Select Simulation Result):'}
+                <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
+                  <Ionicons name="shield-checkmark" size={22} color="#16A34A" />
+                  <Text
+                    style={{
+                      marginLeft: 9,
+                      fontSize: 15,
+                      fontWeight: '800',
+                      color: colors.text
+                    }}
+                  >
+                    Secure checkout by Razorpay
+                  </Text>
+                </View>
+
+                <Text
+                  style={{
+                    fontSize: 12,
+                    lineHeight: 19,
+                    color: colors.muted,
+                    marginBottom: 10
+                  }}
+                >
+                  Continue to Razorpay to choose an available payment method and complete your payment securely.
                 </Text>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                  {[
-                    { id: 'success', label: '✓ Success', color: '#10B981' },
-                    { id: 'failed', label: '✗ Decline', color: '#EF4444' },
-                    { id: 'cancelled', label: '⊘ Cancel', color: '#F59E0B' },
-                    { id: 'expired', label: '⏱ Timeout', color: '#6B7280' },
-                    { id: 'pending', label: '⏳ Pending', color: '#EAB308' }
-                  ].map((mode) => (
-                    <TouchableOpacity
-                      key={mode.id}
-                      onPress={() => setSimulationMode(mode.id)}
-                      style={{
-                        paddingVertical: 5,
-                        paddingHorizontal: 8,
-                        borderRadius: 8,
-                        alignItems: 'center',
-                        backgroundColor: simulationMode === mode.id ? mode.color : 'transparent',
-                        borderWidth: 1,
-                        borderColor: simulationMode === mode.id ? mode.color : colors.border
-                      }}
-                    >
-                      <Text
-                        style={{
-                          fontSize: 10.5,
-                          fontWeight: 'bold',
-                          color: simulationMode === mode.id ? '#FFFFFF' : colors.text
-                        }}
-                      >
-                        {mode.label}
-                      </Text>
-                    </TouchableOpacity>
-                  ))}
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 7 }}>
+                  <Ionicons name="checkmark-circle" size={15} color="#16A34A" />
+                  <Text style={{ marginLeft: 7, fontSize: 12, color: colors.text }}>
+                    UPI and other supported payment methods
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 7 }}>
+                  <Ionicons name="checkmark-circle" size={15} color="#16A34A" />
+                  <Text style={{ marginLeft: 7, fontSize: 12, color: colors.text }}>
+                    Payment verification by the app server
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <Ionicons name="checkmark-circle" size={15} color="#16A34A" />
+                  <Text style={{ marginLeft: 7, fontSize: 12, color: colors.text }}>
+                    Premium activates only after successful verification
+                  </Text>
                 </View>
               </View>
+              {checkoutError && (
+                <View
+                  style={{
+                    padding: 12,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: checkoutError.cancelled ? '#F59E0B' : '#EF4444',
+                    backgroundColor: checkoutError.cancelled
+                      ? (isDark ? '#3D2506' : '#FFFBEB')
+                      : (isDark ? '#450A0A' : '#FEF2F2'),
+                    marginBottom: 12,
+                    flexDirection: 'row',
+                    alignItems: 'flex-start'
+                  }}
+                >
+                  <Ionicons
+                    name={checkoutError.cancelled ? 'information-circle' : 'alert-circle'}
+                    size={18}
+                    color={checkoutError.cancelled ? '#D97706' : '#DC2626'}
+                    style={{ marginTop: 1, marginRight: 8 }}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: '700',
+                        color: checkoutError.cancelled ? '#B45309' : '#B91C1C'
+                      }}
+                    >
+                      {checkoutError.title}
+                    </Text>
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        marginTop: 2,
+                        color: isDark ? '#F8FAFC' : '#334155'
+                      }}
+                    >
+                      {checkoutError.message}
+                    </Text>
+                  </View>
+                </View>
+              )}
+
+              {paymentProcessing && Boolean(paymentStage) && (
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 8 }}>
+                  <ActivityIndicator size="small" color={colors.teal} style={{ marginRight: 8 }} />
+                  <Text style={{ fontSize: 12, fontWeight: '600', color: colors.muted }}>{paymentStage}</Text>
+                </View>
+              )}
 
               {/* Confirm & Pay Button */}
               <TouchableOpacity

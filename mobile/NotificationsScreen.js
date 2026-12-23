@@ -1,6 +1,18 @@
 import React, { useState } from 'react';
-import { View, Text, TouchableOpacity, ScrollView } from 'react-native';
+import { View, Text, TouchableOpacity } from 'react-native';
 import { getTranslation } from './translations';
+
+const FALLBACK_COLORS = {
+  ink: '#0F291E',
+  muted: '#4B6357',
+  blue: '#059669',
+  green: '#059669',
+  amber: '#D97706',
+  soft: '#ECFDF5',
+  card: '#FFFFFF',
+  bg: '#F6F9F6',
+  border: '#D1FAE5',
+};
 
 export default function NotificationsScreen({
   notes = [],
@@ -8,17 +20,21 @@ export default function NotificationsScreen({
   onMarkRead,
   onBack,
   onOpenOfferCta,
-  C,
+  C: themeProp,
   lang = 'en',
 }) {
+  const C = themeProp || FALLBACK_COLORS;
   const t = (k, fb = '') => getTranslation(lang, k, fb);
   const [selectedId, setSelectedId] = useState(null);
   const [activeCategory, setActiveCategory] = useState('all');
 
   const isOfferItem = note => note?.announcementType === 'offer';
 
-  const isRead = note =>
-    (note.readBy || []).includes(user?.id);
+  const getNoteId = (note) => note?.id || note?._id;
+  const isRead = note => {
+    const uid = user?.id || user?._id;
+    return uid ? (note?.readBy || []).includes(uid) : false;
+  };
 
   const formatDate = value => {
     if (!value) return 'Date unavailable';
@@ -43,7 +59,7 @@ export default function NotificationsScreen({
         : notes;
 
   const openNote = note => {
-    setSelectedId(note.id);
+    setSelectedId(getNoteId(note));
     if (!isRead(note) && onMarkRead) onMarkRead(note);
   };
 
@@ -435,16 +451,16 @@ export default function NotificationsScreen({
             borderBottomWidth: 1,
             borderBottomColor: C.border,
           }}>
-            <View style={cell(3, { borderRightWidth: 1, borderRightColor: C.border })}>
+            <View style={cell(2.5, { borderRightWidth: 1, borderRightColor: C.border })}>
               <Text style={headerText}>{t('announcementCol', 'ANNOUNCEMENT')}</Text>
             </View>
-            <View style={cell(1.6, { borderRightWidth: 1, borderRightColor: C.border })}>
+            <View style={cell(1.4, { borderRightWidth: 1, borderRightColor: C.border })}>
               <Text style={headerText}>{t('dateCol', 'DATE')}</Text>
             </View>
-            <View style={cell(1.15, { borderRightWidth: 1, borderRightColor: C.border })}>
+            <View style={cell(1.2, { borderRightWidth: 1, borderRightColor: C.border })}>
               <Text style={headerText}>{t('statusCol', 'STATUS')}</Text>
             </View>
-            <View style={cell(1)}>
+            <View style={cell(1.25, { minWidth: 56 })}>
               <Text style={headerText}>{t('actionCol', 'ACTION')}</Text>
             </View>
           </View>
@@ -456,7 +472,7 @@ export default function NotificationsScreen({
 
             return (
               <View
-                key={note.id}
+                key={getNoteId(note) || String(index)}
                 style={{
                   flexDirection: 'row',
                   backgroundColor: index % 2 === 0 ? C.card : C.bg,
@@ -466,7 +482,7 @@ export default function NotificationsScreen({
               >
                 <TouchableOpacity
                   onPress={() => openNote(note)}
-                  style={cell(3, { borderRightWidth: 1, borderRightColor: C.border })}
+                  style={cell(2.5, { borderRightWidth: 1, borderRightColor: C.border })}
                 >
                   <Text style={{
                     ...bodyText,
@@ -481,13 +497,13 @@ export default function NotificationsScreen({
                   )}
                 </TouchableOpacity>
 
-                <View style={cell(1.6, { borderRightWidth: 1, borderRightColor: C.border })}>
+                <View style={cell(1.4, { borderRightWidth: 1, borderRightColor: C.border })}>
                   <Text style={{ color: C.muted, fontSize: 10, lineHeight: 14 }}>
                     {formatDate(note.createdAt)}
                   </Text>
                 </View>
 
-                <View style={cell(1.15, { borderRightWidth: 1, borderRightColor: C.border })}>
+                <View style={cell(1.2, { borderRightWidth: 1, borderRightColor: C.border })}>
                   <Text style={{
                     color: read ? C.green : C.amber,
                     fontSize: 9,
@@ -497,7 +513,7 @@ export default function NotificationsScreen({
                   </Text>
                 </View>
 
-                <View style={cell(1)}>
+                <View style={cell(1.25, { minWidth: 56 })}>
                   <TouchableOpacity
                     onPress={() => openNote(note)}
                     style={{

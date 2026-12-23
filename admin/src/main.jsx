@@ -17,12 +17,9 @@ import Tickets from '@/pages/Tickets';
 import PremiumManagement from '@/pages/PremiumManagement';
 import SignIn from '@/pages/SignIn';
 import { initProfileFromUser, signOutProfile } from '@/lib/profile-store';
+import { getAdminApiBase, parseApiResponse } from '@/lib/api';
 
-const API = (typeof window !== 'undefined' && window.location?.hostname)
-  ? (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
-      ? 'http://localhost:4000/api'
-      : `http://${window.location.hostname}:4000/api`)
-  : (import.meta.env.VITE_API_URL || 'http://localhost:4000/api');
+const API = getAdminApiBase();
 
 function App() {
   // The token starts empty: nothing protected renders until the stored token is verified below.
@@ -30,7 +27,7 @@ function App() {
   const [checking, setChecking] = useState(() => !!localStorage.getItem('abhyas_admin_token'));
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [data, setData] = useState({ overview: null, users: [], subjects: [], sessions: [] });
+  const [data, setData] = useState({ overview: null, users: [], subjects: [], sessions: [], plans: [] });
   const [form, setForm] = useState({ name: '', paper: 'GS Paper II', topics: 40, title: '', message: '' });
 
   // Destination screen filters and student inspector
@@ -39,6 +36,7 @@ function App() {
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [sessionSearch, setSessionSearch] = useState('');
   const [sessionModeFilter, setSessionModeFilter] = useState('all');
+  const [submittingSubject, setSubmittingSubject] = useState(false);
 
   async function request(url, method = 'GET', body) {
     const res = await fetch(API + url, {
@@ -49,8 +47,8 @@ function App() {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const json = await res.json();
-    if (!res.ok) throw new Error(json.error || 'Request failed');
+    const json = await parseApiResponse(res);
+    if (!res.ok) throw new Error(json.error || `Request failed (HTTP ${res.status})`);
     return json;
   }
 
@@ -67,13 +65,21 @@ function App() {
               Authorization: 'Bearer ' + currentToken,
             },
           }).then(async (r) => {
-            const j = await r.json();
-            if (!r.ok) throw new Error(j.error || 'Failed to load data');
+            const j = await parseApiResponse(r);
+            if (!r.ok) throw new Error(j.error || `Failed to load ${p} (HTTP ${r.status})`);
             return j;
           })
         )
       );
-      setData({ overview, users, subjects, sessions });
+      const plans = await fetch(API + '/admin/plans', {
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + currentToken,
+        },
+      })
+        .then(async (r) => (r.ok ? r.json() : []))
+        .catch(() => []);
+      setData({ overview, users, subjects, sessions, plans: Array.isArray(plans) ? plans : [] });
       if (me?.user) initProfileFromUser(me.user);
     } catch (e) {
       setError(e.message);
@@ -138,7 +144,6 @@ function App() {
     localStorage.setItem('abhyas_admin_token', newToken);
     initProfileFromUser(user);
     setToken(newToken);
-    load(newToken);
   }
 
   function handleSignOut() {
@@ -148,7 +153,7 @@ function App() {
     try { window.dispatchEvent(new Event('abhyas:notifications_updated')); } catch {}
     signOutProfile();
     setToken('');
-    setData({ overview: null, users: [], subjects: [], sessions: [] });
+    setData({ overview: null, users: [], subjects: [], sessions: [], plans: [] });
     setError('');
     toast.success('Signed out');
   }
@@ -167,11 +172,13 @@ function App() {
   // Management Action: Add Subject
   async function addSubject(e) {
     e.preventDefault();
+    if (submittingSubject) return;
+    setSubmittingSubject(true);
     try {
       setError('');
       await request('/admin/subjects', 'POST', {
-        name: form.name,
-        paper: form.paper,
+        name: form.name.trim(),
+        paper: form.paper.trim(),
         topics: Number(form.topics) || 20,
       });
       setForm({ ...form, name: '' });
@@ -180,6 +187,8 @@ function App() {
     } catch (e) {
       setError(e.message);
       toast.error(e.message);
+    } finally {
+      setSubmittingSubject(false);
     }
   }
 
@@ -256,6 +265,7 @@ function App() {
             <Students
               data={data}
               loading={loading}
+              error={error}
               load={load}
               onSignOut={handleSignOut}
             />
@@ -281,6 +291,7 @@ function App() {
             <Sessions
               data={data}
               loading={loading}
+              error={error}
               load={load}
               onSignOut={handleSignOut}
             />
@@ -298,28 +309,39 @@ function App() {
                     <h2 className="text-lg font-bold">Subjects & Syllabus</h2>
                     <span className="text-xs text-muted-foreground">{data.subjects?.length || 0} subjects</span>
                   </div>
+                  {error && (
+                    <div className="mb-4 rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs font-medium text-destructive">
+                      {error}
+                    </div>
+                  )}
                   <div className="flex flex-col gap-3">
-                    {data.subjects?.map((s) => (
-                      <div
-                        key={s.id}
-                        className="flex items-center justify-between p-4 rounded-xl border bg-card hover:bg-muted/30 transition-colors"
-                      >
-                        <div>
-                          <p className="font-bold text-base">{s.name}</p>
-                          <p className="text-xs text-muted-foreground mt-0.5">
-                            {s.paper} • {s.completed}/{s.topics} topics mastered
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => delSubject(s.id)}
-                          className="h-8 w-8 grid place-items-center rounded-lg border text-destructive hover:bg-destructive/10 transition-colors"
-                          title="Delete Subject"
+                    {loading && (!data.subjects || data.subjects.length === 0) ? (
+                      <p className="py-8 text-center text-sm text-muted-foreground">Loading subjects…</p>
+                    ) : !data.subjects || data.subjects.length === 0 ? (
+                      <p className="py-8 text-center text-sm text-muted-foreground">No curriculum subjects found yet.</p>
+                    ) : (
+                      data.subjects.map((s) => (
+                        <div
+                          key={s.id}
+                          className="flex items-center justify-between p-4 rounded-xl border bg-card hover:bg-muted/30 transition-colors"
                         >
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
-                    ))}
+                          <div>
+                            <p className="font-bold text-base">{s.name}</p>
+                            <p className="text-xs text-muted-foreground mt-0.5">
+                              {s.paper} • {s.completed}/{s.topics} topics mastered
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => delSubject(s.id)}
+                            className="h-8 w-8 grid place-items-center rounded-lg border text-destructive hover:bg-destructive/10 transition-colors"
+                            title="Delete Subject"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </section>
 
@@ -363,9 +385,10 @@ function App() {
                     </div>
                     <button
                       type="submit"
-                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground font-semibold text-sm hover:opacity-90 transition-opacity"
+                      disabled={submittingSubject}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground font-semibold text-sm hover:opacity-90 transition-opacity disabled:opacity-60"
                     >
-                      <Plus size={16} /> Add Subject
+                      <Plus size={16} /> {submittingSubject ? 'Adding...' : 'Add Subject'}
                     </button>
                   </form>
                 </section>

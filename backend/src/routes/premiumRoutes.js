@@ -96,8 +96,11 @@ async function ensureDefaultPlans() {
  */
 router.get('/premium/plans', async (req, res) => {
   try {
-    await ensureDefaultPlans();
-    const plans = await PremiumPlan.find({ isActive: true }).sort({ amount: 1 });
+    let plans = await PremiumPlan.find({ isActive: true }).sort({ amount: 1 });
+    if (plans.length === 0) {
+      await ensureDefaultPlans();
+      plans = await PremiumPlan.find({ isActive: true }).sort({ amount: 1 });
+    }
     return res.json({
       success: true,
       plans: plans.map((p) => p.toJSON())
@@ -229,7 +232,15 @@ router.post('/premium/create-order', async (req, res) => {
       order
     });
   } catch (err) {
-    return res.status(400).json({ error: err.message });
+    const msg = err?.message || err?.error?.description || 'Failed to create order';
+    const statusCode =
+      msg.includes('not configured') || msg.includes('credentials missing')
+        ? 503
+        : (err?.statusCode && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 400);
+    return res.status(statusCode).json({
+      error: msg,
+      ...(err?.code ? { code: err.code } : {})
+    });
   }
 });
 
@@ -243,7 +254,7 @@ router.post('/premium/verify-payment', async (req, res) => {
       return res.status(401).json({ error: 'Authentication required' });
     }
 
-    const { orderId, paymentId, signature, simulatedResult = 'success', paymentMethod } = req.body || {};
+    const { orderId, paymentId, signature, paymentMethod } = req.body || {};
     if (!orderId) {
       return res.status(400).json({ error: 'orderId is required' });
     }
@@ -253,7 +264,6 @@ router.post('/premium/verify-payment', async (req, res) => {
       orderId,
       paymentId,
       signature,
-      simulatedResult,
       paymentMethod
     });
 
@@ -286,11 +296,13 @@ router.post('/premium/verify-payment', async (req, res) => {
 router.post('/premium/webhook', async (req, res) => {
   try {
     const signature = req.headers['x-razorpay-signature'];
+    const headerEventId = req.headers['x-razorpay-event-id'];
     const rawBody = req.rawBody || JSON.stringify(req.body);
 
     const result = await paymentService.handleWebhookEvent({
       rawBody,
       signature,
+      headerEventId,
       event: req.body
     });
 
@@ -358,10 +370,17 @@ router.get('/premium/verify-feature-access', requirePremium, (req, res) => {
 // -------------------------------------------------------------
 
 function requireAdmin(req, res, next) {
-  if (!req.user || req.user.role !== 'admin') {
+  if (!req.user || !req.user.id) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  if (req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Administrator access required' });
   }
   next();
+}
+
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /**
@@ -434,41 +453,50 @@ router.get('/admin/premium/overview', requireAdmin, async (req, res) => {
 router.get('/admin/premium/subscriptions', requireAdmin, async (req, res) => {
   try {
     const { search = '', status = 'all', page = 1, limit = 50 } = req.query;
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
 
-    const query = {};
+    const andClauses = [];
     if (status && status !== 'all') {
       if (status === 'expired') {
-        query.$or = [{ status: 'expired' }, { status: 'active', expiryDate: { $lte: new Date() } }];
+        andClauses.push({
+          $or: [
+            { status: 'expired' },
+            { status: { $in: ['active', 'cancellation_scheduled'] }, expiryDate: { $lte: new Date() } }
+          ]
+        });
       } else if (status === 'active') {
-        query.status = 'active';
-        query.expiryDate = { $gt: new Date() };
+        andClauses.push({ status: { $in: ['active', 'cancellation_scheduled'] }, expiryDate: { $gt: new Date() } });
       } else {
-        query.status = status;
+        andClauses.push({ status });
       }
     }
 
     if (search && search.trim()) {
-      const term = search.trim();
+      const term = escapeRegex(search.trim());
       const regex = new RegExp(term, 'i');
-      query.$or = [
-        { userName: regex },
-        { userEmail: regex },
-        { planName: regex },
-        { id: regex }
-      ];
+      andClauses.push({
+        $or: [
+          { userName: regex },
+          { userEmail: regex },
+          { planName: regex },
+          { id: regex }
+        ]
+      });
     }
 
-    const skip = (Math.max(1, Number(page)) - 1) * Number(limit);
+    const query = andClauses.length > 0 ? { $and: andClauses } : {};
+    const skip = (safePage - 1) * safeLimit;
     const [total, subs] = await Promise.all([
       Subscription.countDocuments(query),
-      Subscription.find(query).sort({ createdAt: -1 }).skip(skip).limit(Number(limit))
+      Subscription.find(query).sort({ createdAt: -1 }).skip(skip).limit(safeLimit)
     ]);
 
     return res.json({
       success: true,
       total,
-      page: Number(page),
-      limit: Number(limit),
+      page: safePage,
+      limit: safeLimit,
       subscriptions: subs.map((s) => s.toJSON())
     });
   } catch (err) {
@@ -483,6 +511,8 @@ router.get('/admin/premium/subscriptions', requireAdmin, async (req, res) => {
 router.get('/admin/premium/payments', requireAdmin, async (req, res) => {
   try {
     const { search = '', status = 'all', page = 1, limit = 50 } = req.query;
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
 
     const query = {};
     if (status && status !== 'all') {
@@ -490,7 +520,7 @@ router.get('/admin/premium/payments', requireAdmin, async (req, res) => {
     }
 
     if (search && search.trim()) {
-      const term = search.trim();
+      const term = escapeRegex(search.trim());
       const regex = new RegExp(term, 'i');
       query.$or = [
         { userName: regex },
@@ -501,17 +531,17 @@ router.get('/admin/premium/payments', requireAdmin, async (req, res) => {
       ];
     }
 
-    const skip = (Math.max(1, Number(page)) - 1) * Number(limit);
+    const skip = (safePage - 1) * safeLimit;
     const [total, payments] = await Promise.all([
       Payment.countDocuments(query),
-      Payment.find(query).sort({ createdAt: -1 }).skip(skip).limit(Number(limit))
+      Payment.find(query).sort({ createdAt: -1 }).skip(skip).limit(safeLimit)
     ]);
 
     return res.json({
       success: true,
       total,
-      page: Number(page),
-      limit: Number(limit),
+      page: safePage,
+      limit: safeLimit,
       payments: payments.map((p) => p.toJSON())
     });
   } catch (err) {
@@ -698,8 +728,9 @@ router.delete('/admin/premium/plans/:id', requireAdmin, async (req, res) => {
 router.patch('/admin/premium/subscriptions/:id', requireAdmin, async (req, res) => {
   try {
     const { action, days, extensionDays, reason, notes } = req.body || {};
-    const effectiveDays = Number(extensionDays || days || 30);
-    const effectiveReason = reason || notes || '';
+    const rawDays = extensionDays !== undefined ? extensionDays : (days !== undefined ? days : 30);
+    const effectiveDays = Number(rawDays);
+    const effectiveReason = String(reason || notes || '').trim();
     if (!action) {
       return res.status(400).json({ error: 'action is required (extend, suspend, reactivate, revoke)' });
     }
@@ -714,6 +745,9 @@ router.patch('/admin/premium/subscriptions/:id', requireAdmin, async (req, res) 
     let newExpiry = sub.expiryDate;
 
     if (action === 'extend') {
+      if (!Number.isFinite(effectiveDays) || effectiveDays <= 0 || effectiveDays > 3650) {
+        return res.status(400).json({ error: 'extensionDays must be between 1 and 3650' });
+      }
       const currentExpiry = new Date(sub.expiryDate) > new Date() ? new Date(sub.expiryDate) : new Date();
       currentExpiry.setDate(currentExpiry.getDate() + effectiveDays);
       sub.expiryDate = currentExpiry;
@@ -723,17 +757,17 @@ router.patch('/admin/premium/subscriptions/:id', requireAdmin, async (req, res) 
       // Ensure user model reflects active
       await User.updateOne(
         { id: sub.userId },
-        { $set: { subscriptionTier: 'premium', subscriptionExpiresAt: sub.expiryDate.toISOString() } }
+        { $set: { subscriptionTier: 'premium', subscriptionPlan: sub.planName, subscriptionExpiresAt: sub.expiryDate.toISOString() } }
       ).catch(() => {});
     } else if (action === 'suspend') {
       sub.status = 'suspended';
       await Subscription.updateMany(
-        { userId: sub.userId, status: 'active' },
-        { $set: { status: 'suspended' } }
+        { userId: sub.userId, id: { $ne: sub.id }, status: { $in: ['active', 'cancellation_scheduled'] } },
+        { $set: { status: 'suspended', updatedAt: new Date() } }
       ).catch(() => {});
       await User.updateOne(
         { id: sub.userId },
-        { $set: { subscriptionTier: 'free' } }
+        { $set: { subscriptionTier: 'free', subscriptionPlan: '', subscriptionExpiresAt: '' } }
       ).catch(() => {});
     } else if (action === 'reactivate') {
       sub.status = 'active';
@@ -746,17 +780,17 @@ router.patch('/admin/premium/subscriptions/:id', requireAdmin, async (req, res) 
       }
       await User.updateOne(
         { id: sub.userId },
-        { $set: { subscriptionTier: 'premium', subscriptionExpiresAt: sub.expiryDate.toISOString() } }
+        { $set: { subscriptionTier: 'premium', subscriptionPlan: sub.planName, subscriptionExpiresAt: sub.expiryDate.toISOString() } }
       ).catch(() => {});
     } else if (action === 'revoke') {
       sub.status = 'revoked';
       await Subscription.updateMany(
-        { userId: sub.userId, status: 'active' },
-        { $set: { status: 'revoked' } }
+        { userId: sub.userId, id: { $ne: sub.id }, status: { $in: ['active', 'cancellation_scheduled'] } },
+        { $set: { status: 'revoked', updatedAt: new Date() } }
       ).catch(() => {});
       await User.updateOne(
         { id: sub.userId },
-        { $set: { subscriptionTier: 'free', subscriptionExpiresAt: '' } }
+        { $set: { subscriptionTier: 'free', subscriptionPlan: '', subscriptionExpiresAt: '' } }
       ).catch(() => {});
     } else {
       return res.status(400).json({ error: `Invalid action "${action}"` });
@@ -774,7 +808,7 @@ router.patch('/admin/premium/subscriptions/:id', requireAdmin, async (req, res) 
       adminId: req.user.id,
       adminEmail: req.user.email || 'admin@abhyas.local',
       action,
-      reason: reason || `Admin action: ${action}`,
+      reason: effectiveReason || `Admin action: ${action}`,
       previousStatus,
       newStatus: sub.status,
       previousExpiry,
@@ -799,9 +833,13 @@ router.post('/admin/premium/complimentary', requireAdmin, async (req, res) => {
   try {
     const { userId, studentId, planId, durationDays = 30, reason, notes } = req.body || {};
     const effectiveUserId = userId || studentId;
-    const effectiveReason = reason || notes || 'Complimentary scholarship';
+    const effectiveDays = Number(durationDays);
+    const effectiveReason = String(reason || notes || 'Complimentary scholarship').trim();
     if (!effectiveUserId) {
       return res.status(400).json({ error: 'userId or studentId is required' });
+    }
+    if (!Number.isFinite(effectiveDays) || effectiveDays <= 0 || effectiveDays > 3650) {
+      return res.status(400).json({ error: 'durationDays must be between 1 and 3650' });
     }
     const student = await User.findOne({ id: effectiveUserId });
     if (!student) {
@@ -811,12 +849,21 @@ router.post('/admin/premium/complimentary', requireAdmin, async (req, res) => {
     let planName = 'Complimentary Premium Access';
     if (planId) {
       const plan = await PremiumPlan.findOne({ id: planId });
-      if (plan) planName = plan.name;
+      if (!plan) {
+        return res.status(404).json({ error: `Selected plan "${planId}" was not found` });
+      }
+      planName = plan.name;
     }
 
-    const startDate = new Date();
-    const expiryDate = new Date();
-    expiryDate.setDate(expiryDate.getDate() + Number(durationDays));
+    const activeSub = await Subscription.findOne({
+      userId: student.id,
+      status: { $in: ['active', 'cancellation_scheduled'] },
+      expiryDate: { $gt: new Date() }
+    }).sort({ expiryDate: -1 });
+
+    const startDate = activeSub ? new Date(activeSub.startDate) : new Date();
+    const expiryDate = activeSub ? new Date(activeSub.expiryDate) : new Date();
+    expiryDate.setDate(expiryDate.getDate() + effectiveDays);
 
     const subId = `sub_comp_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const subscription = new Subscription({
@@ -829,11 +876,18 @@ router.post('/admin/premium/complimentary', requireAdmin, async (req, res) => {
       status: 'active',
       startDate,
       expiryDate,
-      grantedBy: 'admin',
+      grantedBy: 'complimentary',
       notes: effectiveReason
     });
 
     await subscription.save();
+
+    if (activeSub) {
+      await Subscription.updateMany(
+        { userId: student.id, id: { $ne: subId }, status: { $in: ['active', 'cancellation_scheduled'] } },
+        { $set: { status: 'expired', notes: `Superseded by complimentary ${subId}`, updatedAt: new Date() } }
+      ).catch(() => {});
+    }
 
     // Update student user record
     student.subscriptionTier = 'premium';
@@ -853,14 +907,14 @@ router.post('/admin/premium/complimentary', requireAdmin, async (req, res) => {
       reason: effectiveReason,
       newStatus: 'active',
       newExpiry: expiryDate,
-      metadata: { durationDays, planName }
+      metadata: { durationDays: effectiveDays, planName }
     });
 
     return res.status(201).json({
       success: true,
       subscription: subscription.toJSON(),
       user: student.toPublicJSON(),
-      message: `Granted ${durationDays} days of complimentary access to ${student.name}`
+      message: `Granted ${effectiveDays} days of complimentary access to ${student.name}`
     });
   } catch (err) {
     return res.status(400).json({ error: err.message });

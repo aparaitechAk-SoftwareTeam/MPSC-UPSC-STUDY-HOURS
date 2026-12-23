@@ -65,13 +65,13 @@ export default function Timer({
   const C = theme || COLORS;
   const [timerExamFilter, setTimerExamFilter] = useState('ALL');
 
-  // Standardize subjects matching syllabus exactly
+  // Standardize subjects matching syllabus & admin subjects
   const sourceSubjects = (Array.isArray(subjects) && subjects.length > 0)
     ? subjects
     : DEFAULT_SYLLABUS_SUBJECTS;
 
   const validSubjects = sourceSubjects.filter(
-    s => s && s.id && (String(s.id).startsWith('upsc-') || String(s.id).startsWith('mpsc-'))
+    s => s && s.id && s.name
   );
 
   const cleanSubjects = validSubjects.length > 0 ? validSubjects : DEFAULT_SYLLABUS_SUBJECTS;
@@ -166,7 +166,8 @@ export default function Timer({
   const rawProgress = selectedDuration > 0 ? elapsed / selectedDuration : 0;
   const growthProgress = Math.max(0, Math.min(1, rawProgress));
   const growthPercentage = Math.round(growthProgress * 100);
-  const isSessionComplete = growthProgress >= 1;
+  const isStopwatch = mode === 'Stopwatch';
+  const isSessionComplete = !isStopwatch && growthProgress >= 1;
 
   // 7 Stages Data Mapping
   const getStageInfo = (p) => {
@@ -222,9 +223,17 @@ export default function Timer({
 
   const currentStage = getStageInfo(growthProgress);
 
+  const notifyWarning = (title, message) => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+      window.alert(`${title}\n\n${message}`);
+    } else {
+      Alert.alert(title, message);
+    }
+  };
+
   const changeMode = (nextMode) => {
     if (running || elapsed > 0 || saving) {
-      Alert.alert(
+      notifyWarning(
         t('sessionInProgressAlert', 'Session in progress'),
         t('sessionInProgressDesc', 'Finish or reset the current session before changing timer mode.')
       );
@@ -258,7 +267,7 @@ export default function Timer({
           ]}
           onPress={() => {
             if (deepZenSessionLocked) {
-              Alert.alert(
+              notifyWarning(
                 t('deepZenActiveAlert', 'Deep Zen is active'),
                 t('deepZenActiveDesc', 'Wait until the countdown reaches 00:00 before exiting Focus Mode.')
               );

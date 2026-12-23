@@ -61,7 +61,7 @@ export default function JungleForestView({
     Animated.timing(animValue, {
       toValue: 1,
       duration: 600,
-      useNativeDriver: true
+      useNativeDriver: Platform.OS !== 'web'
     }).start();
   }, [sessions.length]);
 

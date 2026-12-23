@@ -12,6 +12,7 @@ import {
   Linking,
   StyleSheet,
   ActivityIndicator,
+  Alert,
   Keyboard
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -313,7 +314,7 @@ export default function AbhyasMitra({
   }, [isDark]);
 
   const t = UI_TEXT[activeLang] || UI_TEXT.en;
-  const userName = user?.name ? user.name.split(' ')[0] : 'Bhumika';
+  const userName = user?.name ? user.name.split(' ')[0] : (activeLang === 'mr' ? 'अभ्यासक' : activeLang === 'hi' ? 'मित्र' : 'Aspirant');
   const completedPlansCount = (plans || []).filter(p => p.done).length;
 
   // Initial welcome message
@@ -352,11 +353,12 @@ export default function AbhyasMitra({
     return () => { isMounted = false; };
   }, [storageKey]);
 
-  // Auto-sync conversation list and persist to AsyncStorage whenever messages change
+  // Auto-sync conversation list and persist to AsyncStorage once the student sends a message
   useEffect(() => {
     if (!saveChatHistory || !currentSessionId || messages.length === 0) return;
 
     const userMsg = messages.find(m => m.sender === 'user');
+    if (!userMsg) return;
     const autoTitle = userMsg
       ? (userMsg.text.slice(0, 32) + (userMsg.text.length > 32 ? '...' : ''))
       : (UI_TEXT[activeLang] || UI_TEXT.en).untitledChat;
@@ -589,14 +591,18 @@ export default function AbhyasMitra({
       }
     }
 
-    // Notice if microphone recognition is unavailable in current web context
-    alert(
+    const micNotice =
       activeLang === 'mr'
         ? 'मायक्रोफोन इनपुटसाठी क्रोम/एज ब्राउझरमध्ये व्हॉइस परवानगी आवश्यक आहे.'
         : activeLang === 'hi'
         ? 'माइक्रोफोन इनपुट के लिए क्रोम/एज ब्राउज़र में अनुमति आवश्यक है.'
-        : 'Microphone voice input is supported in Chrome, Edge, and Android speech services.'
-    );
+        : 'Microphone voice input is currently supported on Chrome/Edge Web browsers.';
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.alert === 'function') {
+      window.alert(micNotice);
+    } else {
+      Alert.alert('Voice Input', micNotice);
+    }
   };
 
   const stopListening = () => {
@@ -659,7 +665,7 @@ export default function AbhyasMitra({
         })
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (data && data.reply) {
         const newMsgId = 'm_' + Date.now();
         setMessages(prev => [
@@ -732,6 +738,16 @@ export default function AbhyasMitra({
       onNavigateTab('Analytics');
       return;
     }
+    if (action === 'study_concept' && onNavigateTab) {
+      setIsOpen(false);
+      onNavigateTab('Syllabus');
+      return;
+    }
+    if (action === 'relax_exercise' && onNavigateTab) {
+      setIsOpen(false);
+      onNavigateTab('Timer');
+      return;
+    }
   };
 
   // Color Palette tailored to Complete Light & Dark Modes
@@ -756,6 +772,9 @@ export default function AbhyasMitra({
     mitraBubble: chatbotDark ? '#253440' : '#FFFFFF',
     mitraBubbleBorder: chatbotDark ? '#354956' : '#E1E9ED',
     mitraText: chatbotDark ? '#E8F0F3' : '#243746',
+    botAvatarBg: chatbotDark ? '#1B3A39' : '#E6F4F2',
+    botAvatarBorder: chatbotDark ? '#55B8A8' : '#55A69E',
+    botAvatarIcon: chatbotDark ? '#55B8A8' : '#247C78',
     muted: chatbotDark ? '#A2B2BC' : '#718391',
     chipBg: chatbotDark ? '#1D2A35' : '#FFFFFF',
     chipBorder: chatbotDark ? '#354956' : '#D5E0E6',
@@ -808,9 +827,9 @@ export default function AbhyasMitra({
                   <Ionicons name="chevron-back" size={22} color={colors.backBtnColor} />
                 </TouchableOpacity>
 
-                <View style={[styles.avatarWrapper, { backgroundColor: '#1E3A8A', borderColor: '#38BDF8' }]}>
+                <View style={[styles.avatarWrapper, { backgroundColor: colors.sendBg, borderColor: colors.userBubbleBorder }]}>
                   <Ionicons name="school" size={19} color="#FFFFFF" />
-                  <View style={styles.avatarOnlineDot} />
+                  <View style={[styles.avatarOnlineDot, { borderColor: colors.sendBg }]} />
                 </View>
 
                 <View style={styles.titleContainer}>
@@ -894,8 +913,8 @@ export default function AbhyasMitra({
                     ]}
                   >
                     {!isUser && (
-                      <View style={[styles.botAvatarMini, { backgroundColor: chatbotDark ? '#1E293B' : '#EFF6FF', borderColor: chatbotDark ? '#334155' : '#DBEAFE' }]}>
-                        <Ionicons name="school" size={13} color={chatbotDark ? '#93C5FD' : '#2563EB'} />
+                      <View style={[styles.botAvatarMini, { backgroundColor: colors.botAvatarBg, borderColor: colors.botAvatarBorder }]}>
+                        <Ionicons name="school" size={13} color={colors.botAvatarIcon} />
                       </View>
                     )}
 
@@ -1024,6 +1043,36 @@ export default function AbhyasMitra({
                         </TouchableOpacity>
                       )}
 
+                      {msg.action === 'view_progress' && (
+                        <TouchableOpacity
+                          onPress={() => handleAction('view_progress')}
+                          style={[styles.actionBtn, { backgroundColor: '#059669' }]}
+                        >
+                          <Ionicons name="stats-chart-outline" size={16} color="#ffffff" />
+                          <Text style={styles.actionBtnText}>{msg.suggestedActionLabel || 'View Study Analytics'}</Text>
+                        </TouchableOpacity>
+                      )}
+
+                      {msg.action === 'study_concept' && (
+                        <TouchableOpacity
+                          onPress={() => handleAction('study_concept')}
+                          style={[styles.actionBtn, { backgroundColor: '#059669' }]}
+                        >
+                          <Ionicons name="book-outline" size={16} color="#ffffff" />
+                          <Text style={styles.actionBtnText}>{msg.suggestedActionLabel || 'Open Syllabus Tracker'}</Text>
+                        </TouchableOpacity>
+                      )}
+
+                      {msg.action === 'relax_exercise' && (
+                        <TouchableOpacity
+                          onPress={() => handleAction('relax_exercise')}
+                          style={[styles.actionBtn, { backgroundColor: '#0D9488' }]}
+                        >
+                          <Ionicons name="leaf-outline" size={16} color="#ffffff" />
+                          <Text style={styles.actionBtnText}>{msg.suggestedActionLabel || 'Open Focus Timer'}</Text>
+                        </TouchableOpacity>
+                      )}
+
                       {/* Interactive Quick Replies / Options Chips */}
                       {Array.isArray(msg.quickReplies) && msg.quickReplies.length > 0 && (
                         <View style={styles.quickRepliesContainer}>
@@ -1069,11 +1118,11 @@ export default function AbhyasMitra({
 
               {loading && (
                 <View style={[styles.messageRow, { justifyContent: 'flex-start' }]}>
-                  <View style={[styles.botAvatarMini, { backgroundColor: chatbotDark ? '#1E293B' : '#EFF6FF', borderColor: chatbotDark ? '#334155' : '#DBEAFE' }]}>
-                    <Ionicons name="school" size={13} color={chatbotDark ? '#93C5FD' : '#2563EB'} />
+                  <View style={[styles.botAvatarMini, { backgroundColor: colors.botAvatarBg, borderColor: colors.botAvatarBorder }]}>
+                    <Ionicons name="school" size={13} color={colors.botAvatarIcon} />
                   </View>
                   <View style={[styles.bubble, { backgroundColor: colors.mitraBubble, borderColor: colors.mitraBubbleBorder, paddingVertical: 12 }]}>
-                    <ActivityIndicator size="small" color="#2563EB" />
+                    <ActivityIndicator size="small" color={colors.sendBg} />
                   </View>
                 </View>
               )}
@@ -1084,7 +1133,7 @@ export default function AbhyasMitra({
               <View style={[styles.compactFeaturesStrip, { backgroundColor: colors.cardBg, borderColor: colors.border }]}>
                 <TouchableOpacity
                   onPress={() => setFeaturesGridModal(true)}
-                  style={[styles.featureGridIconBtn, { backgroundColor: isDark ? '#1E293B' : '#EFF6FF' }]}
+                  style={[styles.featureGridIconBtn, { backgroundColor: chatbotDark ? '#1E293B' : '#EFF6FF' }]}
                   hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                 >
                   <Ionicons name="grid-outline" size={11} color="#2563EB" />
@@ -1196,7 +1245,13 @@ export default function AbhyasMitra({
                   placeholder={t.placeholder}
                   placeholderTextColor={chatbotDark ? '#64748B' : '#94A3B8'}
                   style={[styles.textInput, { color: colors.inputText }]}
-                  multiline={true}
+                  multiline={Platform.OS !== 'web'}
+                  onKeyPress={(e) => {
+                    if (Platform.OS === 'web' && e?.nativeEvent?.key === 'Enter' && !e?.nativeEvent?.shiftKey) {
+                      e.preventDefault?.();
+                      sendMessage();
+                    }
+                  }}
                   onSubmitEditing={() => sendMessage()}
                   returnKeyType="send"
                 />
@@ -1300,7 +1355,7 @@ export default function AbhyasMitra({
                 activeOpacity={1}
                 onPress={() => setSettingsModalOpen(false)}
               />
-              <View style={[styles.settingsSheetContent, { backgroundColor: colors.cardBg, borderColor: colors.border }]}>
+              <View style={[styles.settingsSheetContent, { backgroundColor: colors.cardBg, borderColor: colors.border, maxHeight: Platform.OS === 'web' ? '82vh' : '82%' }]}>
                 <View style={[styles.settingsSheetHeader, { borderBottomColor: colors.border }]}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
                     <Ionicons name="settings-sharp" size={17} color="#2563EB" />
@@ -1315,6 +1370,8 @@ export default function AbhyasMitra({
                     <Ionicons name="close-circle" size={20} color={colors.muted} />
                   </TouchableOpacity>
                 </View>
+
+                <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
 
                 {/* 1. Language Translation Selection (English, मराठी, हिंदी) */}
                 <View style={[styles.settingsRow, { borderBottomColor: colors.border, flexDirection: 'column', alignItems: 'stretch', gap: 8 }]}>
@@ -1523,6 +1580,7 @@ export default function AbhyasMitra({
                   </View>
                   <Ionicons name="chevron-forward" size={16} color={colors.muted} />
                 </TouchableOpacity>
+                </ScrollView>
               </View>
             </View>
           </Modal>
@@ -1725,7 +1783,12 @@ export default function AbhyasMitra({
 // -------------------------------------------------------------
 function generateClientFallback(msg, lang, sessions, plans) {
   const lower = String(msg || '').toLowerCase();
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const toLocalDate = (val) => {
+    const d = val ? new Date(val) : new Date();
+    if (isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const todayStr = toLocalDate(new Date());
 
   if (lower.includes('suicide') || lower.includes('kill') || lower.includes('मरावं') || lower.includes('मरना')) {
     return {
@@ -1885,7 +1948,7 @@ function generateClientFallback(msg, lang, sessions, plans) {
   }
 
   if (lower.includes('how much') || lower.includes('progress') || lower.includes('प्रगती') || lower.includes('किती अभ्यास')) {
-    const todaySessions = (sessions || []).filter(s => s.startedAt && s.startedAt.slice(0, 10) === todayStr);
+    const todaySessions = (sessions || []).filter(s => s.startedAt && toLocalDate(s.startedAt) === todayStr);
     const todayMins = todaySessions.reduce((sum, s) => sum + (Number(s.minutes) || 0), 0);
     return {
       text: lang === 'mr'
@@ -2072,8 +2135,8 @@ const styles = StyleSheet.create({
     width: 66,
     height: 66,
     borderRadius: 33,
-    backgroundColor: 'rgba(59, 130, 246, 0.35)',
-    shadowColor: '#3B82F6',
+    backgroundColor: 'rgba(36, 124, 120, 0.32)',
+    shadowColor: '#247C78',
     shadowOffset: { width: 0, height: 0 },
     shadowOpacity: 0.8,
     shadowRadius: 12
@@ -2082,11 +2145,11 @@ const styles = StyleSheet.create({
     width: 58,
     height: 58,
     borderRadius: 29,
-    backgroundColor: '#0B1736',
+    backgroundColor: '#247C78',
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 2,
-    borderColor: '#38BDF8',
+    borderColor: '#55A69E',
     overflow: 'hidden',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 4 },
@@ -2144,11 +2207,11 @@ const styles = StyleSheet.create({
     width: 36,
     height: 36,
     borderRadius: 18,
-    backgroundColor: '#1E3A8A',
+    backgroundColor: '#247C78',
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1.5,
-    borderColor: '#38BDF8'
+    borderColor: '#55A69E'
   },
   avatarOnlineDot: {
     position: 'absolute',
@@ -2159,7 +2222,7 @@ const styles = StyleSheet.create({
     borderRadius: 5,
     backgroundColor: '#22C55E',
     borderWidth: 1.5,
-    borderColor: '#0B1736'
+    borderColor: '#247C78'
   },
   titleContainer: {
     flex: 1,
@@ -2365,7 +2428,7 @@ const styles = StyleSheet.create({
     borderRadius: 13,
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: '#38BDF8',
+    borderColor: '#55A69E',
     marginTop: 2,
     justifyContent: 'center',
     alignItems: 'center'

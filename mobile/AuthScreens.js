@@ -22,6 +22,18 @@ const GREEN_LIGHT = "#ECFDF5";
 const BLUE = GREEN;
 const BLUE_LIGHT = GREEN_LIGHT;
 
+const safeParseResponse = async (res) => {
+  try {
+    const text = await res.text();
+    if (!text || text.trim().startsWith('<') || text.trim().startsWith('<!DOCTYPE')) {
+      return {};
+    }
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+};
+
 export const getAuthTheme = (isDark) => ({
   isDark,
   bg: isDark ? "#0A1612" : "#F6F9F6",
@@ -261,10 +273,6 @@ export default function AuthScreens({
   isDark: propIsDark,
   onToggleTheme: propOnToggleTheme,
 }) {
-  const [showServerModal, setShowServerModal] = useState(false);
-  const [serverInput, setServerInput] = useState(getApiBase());
-  const [serverStatusMsg, setServerStatusMsg] = useState("");
-  const [isPingingServer, setIsPingingServer] = useState(false);
 
   const [internalDark, setInternalDark] = useState(() => {
     if (propIsDark !== undefined) return propIsDark;
@@ -315,6 +323,7 @@ export default function AuthScreens({
   const [adminPassword, setAdminPassword] = useState("");
   const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [isLocalSubmitting, setIsLocalSubmitting] = useState(false);
+  const otpSubmitLockRef = useRef(false);
   const isSubmitting = Boolean(isLocalSubmitting || propSubmitting);
 
   // Countdown timer for OTP resend
@@ -355,24 +364,23 @@ export default function AuthScreens({
     setLocalError("");
     setNoticeMsg("");
     try {
+      const resolvedMethod = String(target || "").includes("@") ? "email" : method;
       const res = await smartApiFetch("/auth/send-otp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           target,
           type,
-          method,
+          method: resolvedMethod,
         }),
       });
-      const data = await parseJsonSafe(res);
-      if (!res.ok || data.success === false || data.delivered === false) {
-        throw new Error(data.error || data.message || "Unable to send verification OTP");
-      }
+      const data = await safeParseResponse(res);
+      if (!res.ok) throw new Error(data.error || "Unable to send verification OTP");
 
       setTimerSeconds(30);
       setCanResend(false);
       setOtp("");
-      const deliveryNote = data.message || `Verification code sent to your ${method === "mobile" ? "mobile" : "email inbox"}. Please check your inbox and spam folder.`;
+      const deliveryNote = data.message || `Verification code sent to your ${resolvedMethod === "mobile" ? "mobile" : "email inbox"}. Please check your inbox and spam folder.`;
       setNoticeMsg(deliveryNote);
       return data;
     } catch (e) {
@@ -430,12 +438,12 @@ export default function AuthScreens({
       return;
     }
 
-    if (password.length < 6) {
+    if (!password || password.length < 6) {
       setLocalError("Password must be at least 6 characters.");
       return;
     }
 
-    if (confirmPassword && password !== confirmPassword) {
+    if (password !== confirmPassword) {
       setLocalError("Passwords do not match. Please re-type password.");
       return;
     }
@@ -507,6 +515,7 @@ export default function AuthScreens({
 
   // --- Complete Sign Up: Verify Email OTP ---
   async function handleCompleteSignUp(otpCode = otp) {
+    if (otpSubmitLockRef.current) return;
     setLocalError("");
     const cleaned = String(otpCode || "").replace(/\D/g, "");
     if (cleaned.length < 6) {
@@ -514,16 +523,30 @@ export default function AuthScreens({
       return;
     }
 
+    otpSubmitLockRef.current = true;
     setIsLocalSubmitting(true);
     try {
       const cleanEmail = email.trim().toLowerCase();
       const vRes = await smartApiFetch("/auth/verify-email", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: cleanEmail, code: cleaned, otp: cleaned }),
+        body: JSON.stringify({ target: cleanEmail, type: "signup", code: cleaned, otp: cleaned }),
       });
-      const vData = await parseJsonSafe(vRes);
-      if (!vRes.ok) throw new Error(vData.error || vData.message || "Invalid verification code");
+      const vData = await safeParseResponse(vRes);
+      if (!vRes.ok) throw new Error(vData.error || "Invalid verification code");
+
+      // Complete registration via API
+      const regRes = await smartApiFetch("/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          email: cleanEmail,
+          password,
+        }),
+      });
+      const regData = await safeParseResponse(regRes);
+      if (!regRes.ok) throw new Error(regData.error || "Registration failed");
 
       if (typeof onLogin === "function") {
         await onLogin({
@@ -534,6 +557,7 @@ export default function AuthScreens({
     } catch (e) {
       setLocalError(e.message || "Email verification failed");
     } finally {
+      otpSubmitLockRef.current = false;
       setIsLocalSubmitting(false);
     }
   }
@@ -566,6 +590,7 @@ export default function AuthScreens({
 
   // --- Forgot Password: Step 2 Verify Code ---
   async function handleForgotVerifyOtp(otpCode = otp) {
+    if (otpSubmitLockRef.current) return;
     setLocalError("");
     const cleaned = String(otpCode || "").replace(/\D/g, "");
     if (cleaned.length < 6) {
@@ -573,17 +598,18 @@ export default function AuthScreens({
       return;
     }
 
+    otpSubmitLockRef.current = true;
     setIsLocalSubmitting(true);
     try {
       const target = (targetContact || email || "").trim();
       const res = await smartApiFetch("/auth/verify-otp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target, code: cleaned, otp: cleaned }),
+        body: JSON.stringify({ target, type: "reset-password", code: cleaned, otp: cleaned }),
         timeout: 10000,
       });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.error || data.message || "Incorrect or expired reset code.");
+      const data = await safeParseResponse(res);
+      if (!res.ok) throw new Error(data.error || "Incorrect or expired reset code.");
 
       setOtp(cleaned);
       setScreen("forgot-reset");
@@ -593,6 +619,7 @@ export default function AuthScreens({
         : e.message;
       setLocalError(msg);
     } finally {
+      otpSubmitLockRef.current = false;
       setIsLocalSubmitting(false);
     }
   }
@@ -628,8 +655,8 @@ export default function AuthScreens({
         }),
         timeout: 10000,
       });
-      const data = await parseJsonSafe(res);
-      if (!res.ok) throw new Error(data.error || data.message || "Unable to update password.");
+      const data = await safeParseResponse(res);
+      if (!res.ok) throw new Error(data.error || "Unable to update password.");
 
       setSuccessMsg("Password successfully reset! You can now sign in with your new credentials.");
       setScreen("forgot-success");
@@ -639,6 +666,7 @@ export default function AuthScreens({
         : e.message;
       setLocalError(msg);
     } finally {
+      otpSubmitLockRef.current = false;
       setIsLocalSubmitting(false);
     }
   }
@@ -682,7 +710,7 @@ export default function AuthScreens({
         }),
         timeout: 10000
       });
-      const data = await parseJsonSafe(res);
+      const data = await safeParseResponse(res);
       if (!res.ok) {
         throw new Error(data.error || data.message || "Invalid credentials. Please verify your student email and password.");
       }
@@ -725,7 +753,7 @@ export default function AuthScreens({
         }),
         timeout: 10000
       });
-      const data = await parseJsonSafe(res);
+      const data = await safeParseResponse(res);
       if (!res.ok) {
         throw new Error(data.error || data.message || "Invalid administrator credentials.");
       }
@@ -733,10 +761,14 @@ export default function AuthScreens({
         throw new Error("Access restricted: Administrator account required.");
       }
 
-      // If running on Web, immediately open the Admin Portal on port 5173!
+      // If running on Web in local development, open the Admin Portal on port 5173
       if (Platform.OS === 'web' && typeof window !== 'undefined') {
-        const adminHost = window.location.hostname || 'localhost';
-        window.location.href = `http://${adminHost}:5173/?token=${encodeURIComponent(data.token)}`;
+        const isLocal = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+        if (isLocal) {
+          window.location.href = `${window.location.protocol}//${window.location.hostname}:5173/?token=${encodeURIComponent(data.token)}`;
+          return;
+        }
+        setLocalError("Admin sign-in succeeded. Please open your dedicated Admin Portal URL to manage this workspace.");
         return;
       }
 
@@ -1148,7 +1180,11 @@ export default function AuthScreens({
                 <SwitchLink
                   text="Wrong contact details?"
                   link="Edit Details"
-                  onPress={() => setScreen("signup")}
+                  onPress={() => {
+                    setLocalError("");
+                    setNoticeMsg("");
+                    setScreen("signup");
+                  }}
                 />
               </View>
             )}
@@ -1335,7 +1371,11 @@ export default function AuthScreens({
                 <SwitchLink
                   text="Want to use a different email?"
                   link="Change Email"
-                  onPress={() => setScreen("forgot-contact")}
+                  onPress={() => {
+                    setLocalError("");
+                    setNoticeMsg("");
+                    setScreen("forgot-contact");
+                  }}
                 />
                 <SwitchLink
                   text="Remembered your password?"
@@ -1441,8 +1481,10 @@ export default function AuthScreens({
                 </TouchableOpacity>
 
                 <PrimaryButton
-                  title="Update Password & Continue"
+                  title={isLocalSubmitting ? "Updating Password..." : "Update Password & Continue"}
                   onPress={handleSaveNewPassword}
+                  disabled={isLocalSubmitting}
+                  isSubmitting={isLocalSubmitting}
                 />
 
                 <View style={{ marginTop: 12 }}>
@@ -1474,7 +1516,7 @@ export default function AuthScreens({
             {screen === "forgot-success" && (
               <View style={[styles.card, { backgroundColor: theme.cardBg, borderColor: theme.cardBorder }]}>
                 <View style={styles.successIconBadge}>
-                  <Ionicons name="checkmark" size={28} color="#FFFFFF" />
+                  <Ionicons name="checkmark" size={28} color={GREEN} />
                 </View>
                 <Text style={[styles.heading, { textAlign: "center", color: theme.heading }]}>
                   Password Reset!
@@ -1501,107 +1543,6 @@ export default function AuthScreens({
 
 
         </KeyboardAvoidingView>
-
-        {/* Server Connection Configuration Modal */}
-        <Modal
-          visible={showServerModal}
-          animationType="fade"
-          transparent
-          onRequestClose={() => setShowServerModal(false)}
-        >
-          <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "center", alignItems: "center", padding: 20 }}>
-            <View style={{ backgroundColor: theme.cardBg, borderColor: theme.cardBorder, borderWidth: 1, borderRadius: 20, padding: 22, width: "100%", maxWidth: 440 }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Ionicons name="server" size={20} color={GREEN} />
-                  <Text style={[styles.heading, { color: theme.heading, marginBottom: 0, fontSize: 18 }]}>Backend Server</Text>
-                </View>
-                <TouchableOpacity onPress={() => setShowServerModal(false)} style={{ padding: 4 }}>
-                  <Ionicons name="close" size={22} color={theme.heading} />
-                </TouchableOpacity>
-              </View>
-
-              <Text style={{ fontSize: 13, color: theme.subtitle, marginBottom: 10 }}>
-                Active Endpoint: <Text style={{ fontWeight: "700", color: theme.heading }}>{getApiBase()}</Text>
-              </Text>
-
-              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.label, marginBottom: 4 }}>Server Base URL (with /api):</Text>
-              <TextInput
-                value={serverInput}
-                onChangeText={setServerInput}
-                placeholder="https://mpsc-upsc-study-hours.onrender.com/api"
-                placeholderTextColor={theme.placeholder}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={{
-                  backgroundColor: theme.inputBg,
-                  borderColor: theme.inputBorder,
-                  borderWidth: 1,
-                  borderRadius: 10,
-                  paddingHorizontal: 12,
-                  paddingVertical: 10,
-                  color: theme.inputText,
-                  fontSize: 13,
-                  marginBottom: 10
-                }}
-              />
-
-              {Boolean(serverStatusMsg) && (
-                <View style={{ backgroundColor: serverStatusMsg.includes("Connected") ? "#ECFDF5" : "#FEF2F2", borderColor: serverStatusMsg.includes("Connected") ? "#A7F3D0" : "#FECACA", borderWidth: 1, borderRadius: 8, padding: 8, marginBottom: 10 }}>
-                  <Text style={{ fontSize: 12, color: serverStatusMsg.includes("Connected") ? "#065F46" : "#991B1B" }}>{serverStatusMsg}</Text>
-                </View>
-              )}
-
-              <Text style={{ fontSize: 12, fontWeight: "600", color: theme.label, marginBottom: 6 }}>Quick Presets:</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
-                <TouchableOpacity
-                  onPress={() => handleApplyPreset("https://mpsc-upsc-study-hours.onrender.com/api")}
-                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>☁️ Cloud (Render)</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => handleApplyPreset("http://192.168.1.5:4000/api")}
-                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>Wi-Fi LAN (192.168.1.5)</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => handleApplyPreset("http://10.0.2.2:4000/api")}
-                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>Emulator (10.0.2.2)</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => handleApplyPreset("")}
-                  style={{ backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10 }}
-                >
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: theme.toggleColor }}>Auto-Detect</Text>
-                </TouchableOpacity>
-              </View>
-
-              <View style={{ flexDirection: "row", gap: 10 }}>
-                <TouchableOpacity
-                  onPress={() => handleTestServer()}
-                  disabled={isPingingServer}
-                  style={{ flex: 1, backgroundColor: GREEN, borderRadius: 10, paddingVertical: 11, alignItems: "center" }}
-                >
-                  {isPingingServer ? (
-                    <ActivityIndicator size="small" color="#fff" />
-                  ) : (
-                    <Text style={{ color: "#fff", fontWeight: "700", fontSize: 13 }}>Test & Connect</Text>
-                  )}
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={() => setShowServerModal(false)}
-                  style={{ flex: 1, backgroundColor: theme.toggleBg, borderWidth: 1, borderColor: theme.toggleBorder, borderRadius: 10, paddingVertical: 11, alignItems: "center" }}
-                >
-                  <Text style={{ color: theme.heading, fontWeight: "600", fontSize: 13 }}>Done</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </View>
-        </Modal>
       </SafeAreaView>
     </AuthThemeContext.Provider>
   );

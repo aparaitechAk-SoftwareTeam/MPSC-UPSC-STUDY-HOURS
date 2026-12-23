@@ -5,24 +5,28 @@ const { PremiumPlan, Payment, Subscription, SubscriptionAuditLog, User, Notifica
 
 class PaymentService {
   getProvider() {
-    const providerName = (process.env.PAYMENT_PROVIDER || 'mock').toLowerCase();
+    const providerName = (process.env.PAYMENT_PROVIDER || '').trim().toLowerCase();
     if (providerName === 'razorpay') {
       return razorpayProvider;
     }
-    return mockProvider;
+    throw new Error('Payment provider is not configured correctly. Set PAYMENT_PROVIDER=razorpay.');
   }
 
   /**
    * Helper to execute queries with Mongoose or fallback
    */
-  async findPlanById(planId) {
+  async findPlanById(planId, { activeOnly = false } = {}) {
     if (!planId) return null;
-    let plan = await PremiumPlan.findOne({ id: planId });
+    const baseFilter = activeOnly ? { isActive: true } : {};
+    let plan = await PremiumPlan.findOne({ id: planId, ...baseFilter });
     if (!plan) {
+      const escaped = String(planId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       plan = await PremiumPlan.findOne({
+        ...baseFilter,
+        isActive: true,
         $or: [
-          { category: String(planId).toUpperCase() },
-          { id: { $regex: new RegExp(String(planId), 'i') } }
+          { category: String(planId).toLowerCase() },
+          { id: { $regex: new RegExp(`^${escaped}$`, 'i') } }
         ]
       });
     }
@@ -74,7 +78,7 @@ class PaymentService {
       throw new Error('User authentication required to initiate payment');
     }
 
-    const plan = await this.findPlanById(planId);
+    const plan = await this.findPlanById(planId, { activeOnly: true });
     if (!plan) {
       throw new Error(`Plan "${planId}" not found`);
     }
@@ -146,7 +150,7 @@ class PaymentService {
   /**
    * Verify and complete payment idempotently
    */
-  async verifyPayment({ user, orderId, paymentId, signature, simulatedResult = 'success', paymentMethod }) {
+  async verifyPayment({ user, orderId, paymentId, signature, paymentMethod }) {
     if (!orderId) {
       throw new Error('orderId is required for payment verification');
     }
@@ -161,18 +165,34 @@ class PaymentService {
       throw new Error('Unauthorized: Payment belongs to another user account');
     }
 
-    // Idempotency: If already verified successfully, return existing subscription
+    // Idempotency: Return success only when a valid active subscription exists.
     if (payment.status === 'success') {
       const existingSub = await Subscription.findOne({
         userId: payment.userId,
-        planId: payment.planId,
-        status: 'active'
-      });
+        $or: [
+          ...(payment.paymentId ? [{ paymentId: payment.paymentId }] : []),
+          { planId: payment.planId }
+        ],
+        status: { $in: ['active', 'cancellation_scheduled'] },
+        expiryDate: { $gt: new Date() }
+      }).sort({ expiryDate: -1 });
+
+      if (!existingSub) {
+        return {
+          success: false,
+          status: 'subscription_missing',
+          failureReason: 'This payment was already processed, but no active subscription was found. Please contact support. Do not make another payment.',
+          orderId: payment.orderId
+        };
+      }
+
+      const existingUserDoc = await User.findOne({ id: payment.userId }).catch(() => null);
       return {
         success: true,
         alreadyProcessed: true,
         payment,
         subscription: existingSub,
+        user: existingUserDoc ? existingUserDoc.toPublicJSON() : null,
         message: 'Payment was already verified and subscription is active.'
       };
     }
@@ -182,7 +202,8 @@ class PaymentService {
       orderId,
       paymentId: paymentId || payment.paymentId,
       signature,
-      simulatedResult,
+      expectedAmount: payment.amount,
+      expectedCurrency: payment.currency || 'INR',
       paymentMethod
     });
 
@@ -203,22 +224,107 @@ class PaymentService {
       };
     }
 
-    // Mark payment as success
-    payment.status = 'success';
-    payment.paymentId = verification.paymentId || paymentId;
-    if (paymentMethod || verification.paymentMethod) {
-      payment.paymentMethod = paymentMethod || verification.paymentMethod;
+    // Prevent reusing a paymentId across different orders
+    const verifiedPaymentId = verification.paymentId || paymentId;
+    if (verifiedPaymentId) {
+      const reusedPayment = await Payment.findOne({
+        paymentId: verifiedPaymentId,
+        orderId: { $ne: orderId },
+        status: 'success'
+      });
+      if (reusedPayment) {
+        return {
+          success: false,
+          status: 'failed',
+          failureReason: 'Payment ID has already been applied to another order.',
+          orderId: payment.orderId
+        };
+      }
     }
-    await payment.save();
+
+    // Atomically claim the payment record so concurrent verifications cannot create duplicate subscriptions
+    const claimedPayment = await Payment.findOneAndUpdate(
+      { orderId, status: { $ne: 'success' } },
+      {
+        $set: {
+          status: 'success',
+          paymentId: verifiedPaymentId,
+          ...(paymentMethod || verification.paymentMethod
+            ? { paymentMethod: paymentMethod || verification.paymentMethod }
+            : {})
+        }
+      },
+      { returnDocument: 'after' }
+    );
+
+    if (!claimedPayment) {
+      const findMatchingSub = async () =>
+        Subscription.findOne({
+          userId: payment.userId,
+          $or: [
+            ...(verifiedPaymentId ? [{ paymentId: verifiedPaymentId }] : []),
+            { planId: payment.planId }
+          ],
+          status: { $in: ['active', 'cancellation_scheduled'] },
+          expiryDate: { $gt: new Date() }
+        }).sort({ expiryDate: -1 });
+
+      let existingSub = await findMatchingSub();
+      if (!existingSub) {
+        await new Promise((r) => setTimeout(r, 150));
+        existingSub = await findMatchingSub();
+      }
+
+      if (existingSub) {
+        const existingUserDoc = await User.findOne({ id: payment.userId }).catch(() => null);
+        return {
+          success: true,
+          alreadyProcessed: true,
+          status: 'success',
+          payment: await Payment.findOne({ orderId }) || payment,
+          subscription: existingSub,
+          user: existingUserDoc ? existingUserDoc.toPublicJSON() : null,
+          expiryDate: existingSub.expiryDate ? new Date(existingSub.expiryDate).toISOString() : undefined,
+          message: 'Payment was already verified and subscription is active.'
+        };
+      }
+      return {
+        success: false,
+        status: 'subscription_missing',
+        failureReason: 'Payment was already claimed concurrently. Please refresh your subscription status.',
+        orderId: payment.orderId
+      };
+    }
+
+    const activePaymentDoc = claimedPayment;
+    if (verifiedPaymentId) {
+      const existingForPayment = await Subscription.findOne({
+        userId: activePaymentDoc.userId,
+        paymentId: verifiedPaymentId
+      });
+      if (existingForPayment) {
+        const existingUserDoc = await User.findOne({ id: payment.userId }).catch(() => null);
+        return {
+          success: true,
+          alreadyProcessed: true,
+          status: 'success',
+          payment: activePaymentDoc,
+          subscription: existingForPayment,
+          user: existingUserDoc ? existingUserDoc.toPublicJSON() : null,
+          expiryDate: existingForPayment.expiryDate ? new Date(existingForPayment.expiryDate).toISOString() : undefined,
+          message: 'Payment was already verified and subscription is active.'
+        };
+      }
+    }
 
     // Activate or extend subscription
     const plan = await this.findPlanById(payment.planId);
     const durationDays = (plan && plan.durationDays) || payment.metadata?.durationDays || 30;
 
-    // Check if user already has an active subscription for this or any plan
+    // Check if user already has an active or cancellation_scheduled subscription
     const activeSub = await Subscription.findOne({
       userId: payment.userId,
-      status: 'active',
+      status: { $in: ['active', 'cancellation_scheduled'] },
       expiryDate: { $gt: new Date() }
     }).sort({ expiryDate: -1 });
 
@@ -226,7 +332,7 @@ class PaymentService {
     let expiryDate = new Date();
 
     if (activeSub && new Date(activeSub.expiryDate) > new Date()) {
-      // Extend from current expiry date
+      // Extend from current expiry date and supersede prior active record cleanly
       startDate = new Date(activeSub.startDate);
       expiryDate = new Date(activeSub.expiryDate);
       expiryDate.setDate(expiryDate.getDate() + durationDays);
@@ -238,20 +344,37 @@ class PaymentService {
     const subId = `sub_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const subscription = new Subscription({
       id: subId,
-      userId: payment.userId,
-      userEmail: payment.userEmail,
-      userName: payment.userName,
-      planId: payment.planId,
-      planName: payment.planName,
-      paymentId: payment.paymentId,
+      userId: activePaymentDoc.userId,
+      userEmail: activePaymentDoc.userEmail,
+      userName: activePaymentDoc.userName,
+      planId: activePaymentDoc.planId,
+      planName: activePaymentDoc.planName,
+      paymentId: verifiedPaymentId || activePaymentDoc.paymentId,
       status: 'active',
       startDate,
       expiryDate,
       grantedBy: provider.name === 'mock' ? 'mock' : 'payment',
-      notes: `Activated via ${provider.name} payment: ${payment.orderId}`
+      notes: `Activated via ${provider.name} payment: ${activePaymentDoc.orderId}`
     });
 
     await subscription.save();
+
+    if (activeSub) {
+      await Subscription.updateMany(
+        {
+          userId: payment.userId,
+          id: { $ne: subId },
+          status: { $in: ['active', 'cancellation_scheduled'] }
+        },
+        {
+          $set: {
+            status: 'expired',
+            notes: `Extended into ${subId} via order ${activePaymentDoc.orderId}`,
+            updatedAt: new Date()
+          }
+        }
+      ).catch(() => {});
+    }
 
     // Synchronize User model
     const userDoc = await User.findOne({ id: payment.userId });
@@ -265,7 +388,7 @@ class PaymentService {
     return {
       success: true,
       status: 'success',
-      payment,
+      payment: activePaymentDoc,
       subscription,
       expiryDate: expiryDate.toISOString(),
       user: userDoc ? userDoc.toPublicJSON() : null
@@ -313,31 +436,36 @@ class PaymentService {
       }
     });
 
-    const refundAmount = refundRes.amount || amount || payment.amount;
-    payment.status = 'refunded';
+    const refundAmount = Number(refundRes.amount || amount || payment.amount);
+    const totalRefundedSoFar = (Number(payment.refundAmount) || 0) + refundAmount;
+    const isPartialRefund = totalRefundedSoFar < Number(payment.amount || 0);
+    payment.status = isPartialRefund ? 'partially_refunded' : 'refunded';
     payment.refundId = refundRes.refundId || `rfnd_${Date.now()}`;
-    payment.refundAmount = refundAmount;
+    payment.refundAmount = totalRefundedSoFar;
     payment.refundReason = reason || 'Admin requested refund';
     await payment.save();
 
-    // Revoke ONLY the subscription explicitly associated with this payment
-    const orConditions = [];
-    if (payment.paymentId) orConditions.push({ paymentId: payment.paymentId });
-    if (payment.orderId) orConditions.push({ notes: { $regex: payment.orderId } });
-    if (payment.id) orConditions.push({ 'metadata.paymentId': payment.id });
+    if (!isPartialRefund) {
+      // Revoke ONLY the subscription explicitly associated with this payment on full refund
+      const escapedOrderId = payment.orderId ? String(payment.orderId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+      const orConditions = [];
+      if (payment.paymentId) orConditions.push({ paymentId: payment.paymentId });
+      if (escapedOrderId) orConditions.push({ notes: { $regex: escapedOrderId } });
+      if (payment.id) orConditions.push({ 'metadata.paymentId': payment.id });
 
-    const activeSubs = orConditions.length > 0
-      ? await Subscription.find({
-          userId: payment.userId,
-          status: { $in: ['active', 'cancellation_scheduled'] },
-          $or: orConditions
-        })
-      : [];
+      const activeSubs = orConditions.length > 0
+        ? await Subscription.find({
+            userId: payment.userId,
+            status: { $in: ['active', 'cancellation_scheduled'] },
+            $or: orConditions
+          })
+        : [];
 
-    for (const sub of activeSubs) {
-      sub.status = 'revoked';
-      sub.notes = (sub.notes ? sub.notes + ' | ' : '') + `Refund processed (${payment.refundId})`;
-      await sub.save();
+      for (const sub of activeSubs) {
+        sub.status = 'revoked';
+        sub.notes = (sub.notes ? sub.notes + ' | ' : '') + `Refund processed (${payment.refundId})`;
+        await sub.save();
+      }
     }
 
     // Check if user has other active subscriptions
@@ -386,7 +514,7 @@ class PaymentService {
   /**
    * Handle Razorpay webhook event with signature verification & deduplication
    */
-  async handleWebhookEvent({ rawBody, signature, event }) {
+  async handleWebhookEvent({ rawBody, signature, event, headerEventId }) {
     const provider = razorpayProvider;
 
     // Verify webhook cryptographic signature
@@ -396,71 +524,121 @@ class PaymentService {
     }
 
     const payload = typeof event === 'object' && event !== null ? event : JSON.parse(rawBody.toString('utf8'));
-    const eventId = payload.id || `evt_${Date.now()}`;
+    const eventId = headerEventId || payload.id || `evt_${crypto.createHash('sha256').update(String(rawBody)).digest('hex').slice(0, 16)}`;
     const eventType = payload.event;
     const paymentEntity = payload.payload?.payment?.entity;
     const orderEntity = payload.payload?.order?.entity;
     const refundEntity = payload.payload?.refund?.entity;
 
     // Deduplication check: check if event already recorded
-    const existingPayment = await Payment.findOne({
-      $or: [
-        { 'metadata.processedWebhookEvents': eventId },
-        { paymentId: paymentEntity?.id }
-      ]
-    });
+    const dedupClauses = [{ 'metadata.processedWebhookEvents': eventId }];
+    if (paymentEntity?.id) {
+      dedupClauses.push({ paymentId: paymentEntity.id });
+    }
+    const existingPayment = await Payment.findOne({ $or: dedupClauses });
 
-    if (eventType === 'payment.captured' && existingPayment?.status === 'success') {
-      return { success: true, message: 'Event already processed', duplicate: true };
+    if ((eventType === 'payment.captured' || eventType === 'order.paid') && existingPayment?.status === 'success') {
+      return { success: true, message: 'Event already processed', duplicate: true, eventId };
     }
 
     if (eventType === 'payment.captured' || eventType === 'order.paid') {
       const orderId = paymentEntity?.order_id || orderEntity?.id;
-      const paymentId = paymentEntity?.id;
-      let payment = await Payment.findOne({ orderId });
+      const paymentId = paymentEntity?.id || '';
+      const existingOrder = orderId ? await Payment.findOne({ orderId }) : null;
+      if (!existingOrder) {
+        return { success: true, ignored: true, reason: 'Order not found locally', event: eventType, eventId };
+      }
 
-      if (payment && payment.status !== 'success') {
-        payment.status = 'success';
-        payment.paymentId = paymentId;
-        payment.paymentMethod = paymentEntity?.method || 'razorpay';
-        if (!payment.metadata) payment.metadata = {};
-        if (!payment.metadata.processedWebhookEvents) payment.metadata.processedWebhookEvents = [];
-        payment.metadata.processedWebhookEvents.push(eventId);
-        await payment.save();
+      if (paymentEntity) {
+        if (paymentEntity.status && paymentEntity.status !== 'captured') {
+          throw new Error(`Webhook payment "${paymentId}" status is "${paymentEntity.status}", expected "captured"`);
+        }
+        if (
+          typeof paymentEntity.amount === 'number' &&
+          Number(existingOrder.amount) > 0 &&
+          paymentEntity.amount !== Number(existingOrder.amount)
+        ) {
+          throw new Error('Webhook payment amount mismatch');
+        }
+      }
 
-        const plan = await this.findPlanById(payment.planId);
-        const durationDays = (plan && plan.durationDays) || payment.metadata?.durationDays || 30;
+      const claimed = await Payment.findOneAndUpdate(
+        { orderId, status: { $ne: 'success' } },
+        {
+          $set: {
+            status: 'success',
+            ...(paymentId ? { paymentId } : {}),
+            paymentMethod: paymentEntity?.method || 'razorpay'
+          },
+          $addToSet: { 'metadata.processedWebhookEvents': eventId }
+        },
+        { returnDocument: 'after' }
+      );
 
+      if (claimed) {
+        const plan = await this.findPlanById(claimed.planId);
+        const durationDays = (plan && plan.durationDays) || claimed.metadata?.durationDays || 30;
+        const activeSub = await Subscription.findOne({
+          userId: claimed.userId,
+          status: { $in: ['active', 'cancellation_scheduled'] },
+          expiryDate: { $gt: new Date() }
+        }).sort({ expiryDate: -1 });
+
+        let startDate = new Date();
         let expiryDate = new Date();
-        expiryDate.setDate(expiryDate.getDate() + durationDays);
+        if (activeSub && new Date(activeSub.expiryDate) > new Date()) {
+          startDate = new Date(activeSub.startDate);
+          expiryDate = new Date(activeSub.expiryDate);
+          expiryDate.setDate(expiryDate.getDate() + durationDays);
+        } else {
+          expiryDate.setDate(expiryDate.getDate() + durationDays);
+        }
 
+        const subId = `sub_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         const sub = new Subscription({
-          id: `sub_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-          userId: payment.userId,
-          userEmail: payment.userEmail,
-          userName: payment.userName,
-          planId: payment.planId,
-          planName: payment.planName,
-          paymentId,
+          id: subId,
+          userId: claimed.userId,
+          userEmail: claimed.userEmail,
+          userName: claimed.userName,
+          planId: claimed.planId,
+          planName: claimed.planName,
+          paymentId: paymentId || claimed.paymentId,
           status: 'active',
-          startDate: new Date(),
+          startDate,
           expiryDate,
           grantedBy: 'webhook',
           notes: `Activated via Razorpay webhook: ${eventId}`
         });
         await sub.save();
 
-        const userDoc = await User.findOne({ id: payment.userId });
+        if (activeSub) {
+          await Subscription.updateMany(
+            {
+              userId: claimed.userId,
+              id: { $ne: subId },
+              status: { $in: ['active', 'cancellation_scheduled'] }
+            },
+            {
+              $set: {
+                status: 'expired',
+                notes: `Extended into ${subId} via webhook ${eventId}`,
+                updatedAt: new Date()
+              }
+            }
+          ).catch(() => {});
+        }
+
+        const userDoc = await User.findOne({ id: claimed.userId });
         if (userDoc) {
           userDoc.subscriptionTier = 'premium';
-          userDoc.subscriptionPlan = payment.planName;
+          userDoc.subscriptionPlan = claimed.planName;
           userDoc.subscriptionExpiresAt = expiryDate.toISOString();
           await userDoc.save();
         }
       }
     } else if (eventType === 'payment.failed') {
       const orderId = paymentEntity?.order_id;
-      const payment = await Payment.findOne({ orderId });
+      const payment = orderId ? await Payment.findOne({ orderId }) : null;
       if (payment && payment.status !== 'success') {
         payment.status = 'failed';
         payment.paymentId = paymentEntity?.id || '';
@@ -472,22 +650,39 @@ class PaymentService {
       if (paymentId) {
         const payment = await Payment.findOne({ paymentId });
         if (payment && payment.status !== 'refunded') {
-          payment.status = 'refunded';
+          const refundAmt = Number(refundEntity?.amount || payment.amount);
+          const totalRefunded = (Number(payment.refundAmount) || 0) + refundAmt;
+          const isPartial = totalRefunded < Number(payment.amount || 0);
+          payment.status = isPartial ? 'partially_refunded' : 'refunded';
           payment.refundId = refundEntity?.id || '';
-          payment.refundAmount = refundEntity?.amount || payment.amount;
+          payment.refundAmount = totalRefunded;
           await payment.save();
 
-          await Subscription.updateMany(
-            { paymentId, status: 'active' },
-            { $set: { status: 'revoked', notes: `Revoked via Razorpay webhook refund: ${refundEntity?.id}` } }
-          );
+          if (!isPartial) {
+            await Subscription.updateMany(
+              { paymentId, status: { $in: ['active', 'cancellation_scheduled'] } },
+              { $set: { status: 'revoked', notes: `Revoked via Razorpay webhook refund: ${refundEntity?.id}` } }
+            );
 
-          const userDoc = await User.findOne({ id: payment.userId });
-          if (userDoc) {
-            userDoc.subscriptionTier = 'free';
-            userDoc.subscriptionPlan = '';
-            userDoc.subscriptionExpiresAt = '';
-            await userDoc.save();
+            const otherActiveSub = await Subscription.findOne({
+              userId: payment.userId,
+              status: { $in: ['active', 'cancellation_scheduled'] },
+              expiryDate: { $gt: new Date() }
+            }).sort({ expiryDate: -1 });
+
+            const userDoc = await User.findOne({ id: payment.userId });
+            if (userDoc) {
+              if (otherActiveSub) {
+                userDoc.subscriptionTier = 'premium';
+                userDoc.subscriptionPlan = otherActiveSub.planName;
+                userDoc.subscriptionExpiresAt = otherActiveSub.expiryDate.toISOString();
+              } else {
+                userDoc.subscriptionTier = 'free';
+                userDoc.subscriptionPlan = '';
+                userDoc.subscriptionExpiresAt = '';
+              }
+              await userDoc.save();
+            }
           }
         }
       }

@@ -38,7 +38,9 @@ const SUPPORT_EMAIL =
   import.meta.env.VITE_SUPPORT_EMAIL || "support@abhyas.local";
 const STORE_URL = import.meta.env.VITE_STORE_URL || "";
 const PRIVACY_URL = import.meta.env.VITE_PRIVACY_URL || "";
-const API = import.meta.env.VITE_API_URL || "http://localhost:4000/api";
+import { getAdminApiBase, parseApiResponse } from "@/lib/api";
+
+const API = getAdminApiBase();
 
 export default function SettingsPage({ onSignOut }) {
   const profile = useProfile();
@@ -99,13 +101,18 @@ export default function SettingsPage({ onSignOut }) {
     window.location.href = mailtoUrl;
   };
 
-  const handleCopySupportEmail = (e) => {
+  const handleCopySupportEmail = async (e) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(SUPPORT_EMAIL).then(() => {
-      setCopiedEmail(true);
-      toast.success("Support email copied to clipboard!");
-      setTimeout(() => setCopiedEmail(false), 2000);
-    });
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(SUPPORT_EMAIL);
+        setCopiedEmail(true);
+        toast.success("Support email copied to clipboard!");
+        setTimeout(() => setCopiedEmail(false), 2000);
+        return;
+      } catch {}
+    }
+    toast.info(`Support email: ${SUPPORT_EMAIL}`);
   };
 
   // Action: Rate App
@@ -128,8 +135,12 @@ export default function SettingsPage({ onSignOut }) {
 
   // Action: Confirm Account Deletion
   const handleConfirmDelete = async () => {
-    setDeleting(true);
     const token = localStorage.getItem("abhyas_admin_token");
+    if (!token) {
+      toast.error("Authentication required to delete account.");
+      return;
+    }
+    setDeleting(true);
 
     try {
       const res = await fetch(API + "/users/me", {
@@ -139,20 +150,21 @@ export default function SettingsPage({ onSignOut }) {
           Authorization: "Bearer " + token,
         },
       });
+      const data = await parseApiResponse(res);
 
       if (!res.ok) {
-        throw new Error(`Server returned status ${res.status}`);
+        throw new Error(data.error || `Server returned status ${res.status}`);
       }
 
       setDeleteModalOpen(false);
       setDeleting(false);
       toast.success("Account deleted");
       if (onSignOut) onSignOut();
-    } catch {
+    } catch (err) {
       setDeleting(false);
       setDeleteModalOpen(false);
-      toast.error("Account Deletion Unavailable", {
-        description: `The backend server does not currently provide an active account-deletion endpoint. Your account and administrative data have NOT been modified. To remove your account, please contact the system administrator at ${SUPPORT_EMAIL}.`,
+      toast.error("Account Deletion Failed", {
+        description: `${err?.message || "Unable to complete account deletion."} Your administrative account has NOT been modified. For assistance, contact ${SUPPORT_EMAIL}.`,
         duration: 8000,
       });
     }
@@ -481,7 +493,10 @@ export default function SettingsPage({ onSignOut }) {
             <AlertDialogAction
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               disabled={deleting}
-              onClick={handleConfirmDelete}
+              onClick={(e) => {
+                e.preventDefault();
+                handleConfirmDelete();
+              }}
             >
               {deleting ? "Deleting..." : "Permanently Delete"}
             </AlertDialogAction>
