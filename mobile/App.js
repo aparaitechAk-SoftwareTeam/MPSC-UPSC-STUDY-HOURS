@@ -1022,6 +1022,9 @@ function MainApp() {
   const [zenMode, setZenMode] = useState('Light Zen');
   const [deepZenUnlocked, setDeepZenUnlocked] = useState(false);
   const [deepZenInterruptions, setDeepZenInterruptions] = useState(0);
+  const [deepZenUsage, setDeepZenUsage] = useState(null);
+  const [deepZenStarting, setDeepZenStarting] = useState(false);
+  const deepZenStartingRef = useRef(false);
   const deepZenLocked = zenMode === 'Deep Zen' && !deepZenUnlocked;
   const deepZenSessionActive = deepZenLocked && (running || elapsed > 0);
 
@@ -1474,6 +1477,9 @@ function MainApp() {
       setSelectedOffer(null);
     }
 
+    if (nextTab === 'Timer' && token) {
+      fetchDeepZenStatus(token);
+    }
     if (nextTab === 'Analytics') {
       if (tab === 'Analytics' && analyticsSessionGranted) return;
       if (openingAnalyticsRef.current) return;
@@ -2176,15 +2182,50 @@ function MainApp() {
     }
   }
 
+  // Fetch authoritative Deep Zen entitlement & daily IST usage (2/day for Premium)
+  async function fetchDeepZenStatus(activeToken = token) {
+    if (!activeToken) return null;
+    try {
+      const res = await smartApiFetch('/deep-zen/status', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${activeToken}`
+        }
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && typeof data.dailyLimit === 'number') {
+          setDeepZenUsage(data);
+          return data;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  useEffect(() => {
+    if (token) {
+      fetchDeepZenStatus(token);
+    } else {
+      setDeepZenUsage(null);
+    }
+  }, [token]);
+
   // Start a new session or resume a paused session.
-  function startSession() {
+  async function startSession() {
     if (savingSession.current) return;
     if (activeStartedAt.current !== null) return;
+    if (deepZenStartingRef.current) return;
     autoSaveTriggered.current = false;
-    if (elapsed === 0) {
+
+    const isFreshStart = elapsed === 0;
+    let nextSessionClientId = sessionClientIdRef.current;
+    if (isFreshStart) {
       setDeepZenUnlocked(false);
       setDeepZenInterruptions(0);
-      sessionClientIdRef.current = `ses_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      nextSessionClientId = `ses_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      sessionClientIdRef.current = nextSessionClientId;
       pinningPromptAttempted.current = false;
     }
 
@@ -2206,6 +2247,65 @@ function MainApp() {
         'Your countdown has finished. Save the session or reset the timer before starting again.'
       );
       return;
+    }
+
+    // Backend-enforced Deep Zen check (only when starting a new session, never on resume or other modes)
+    if (zenMode === 'Deep Zen' && isFreshStart) {
+      deepZenStartingRef.current = true;
+      setDeepZenStarting(true);
+      try {
+        const res = await smartApiFetch('/deep-zen/start', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({ sessionClientId: nextSessionClientId })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data?.status) {
+          setDeepZenUsage(data.status);
+        }
+
+        if (res.status === 403 || data?.code === 'PREMIUM_REQUIRED') {
+          setZenMode('Light Zen');
+          appAlert(
+            'Premium Feature',
+            data?.message || 'Deep Zen is a Premium feature. Upgrade to Premium to access it.'
+          );
+          return;
+        }
+
+        if (res.status === 429 || data?.code === 'DEEP_ZEN_LIMIT_REACHED' || data?.code === 'DEEP_ZEN_FREE_LIMIT_REACHED') {
+          const isFreeLimit = data?.code === 'DEEP_ZEN_FREE_LIMIT_REACHED' || Boolean(data?.upgradeRequired);
+          appAlert(
+            isFreeLimit ? 'Free Session Used' : 'Daily Limit Reached',
+            data?.message || (
+              isFreeLimit
+                ? 'Your free Deep Zen session for today has been used.'
+                : 'Your daily Deep Zen limit is completed. You can use Deep Zen again tomorrow.'
+            )
+          );
+          return;
+        }
+
+        if (!res.ok || !data?.allowed) {
+          appAlert(
+            'Deep Zen Unavailable',
+            data?.error || data?.message || 'Unable to verify Deep Zen access. Please try again.'
+          );
+          return;
+        }
+      } catch (err) {
+        appAlert(
+          'Connection Error',
+          'Could not verify Deep Zen access with the server. Please check your connection and try again.'
+        );
+        return;
+      } finally {
+        deepZenStartingRef.current = false;
+        setDeepZenStarting(false);
+      }
     }
 
     activeStartedAt.current = Date.now();
@@ -5755,6 +5855,9 @@ function MainApp() {
                 deepZenUnlocked={deepZenUnlocked}
                 setDeepZenUnlocked={setDeepZenUnlocked}
                 deepZenLocked={deepZenLocked}
+                deepZenUsage={deepZenUsage}
+                deepZenStarting={deepZenStarting}
+                onOpenUpgrade={() => handleTabChange('Premium')}
                 requestExitFocus={() => setExitFocusConfirmOpen(true)}
                 theme={C}
                 isDarkMode={isDark}

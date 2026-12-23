@@ -25,6 +25,10 @@ const {
     buildPersonalizedStudyContext,
     generatePersonalizedGuidanceReply
 } = require('./services/mitraAccessService');
+const {
+    getDeepZenStatus,
+    startDeepZenSession
+} = require('./services/deepZenAccessService');
 const subscriptionResolver = require('./services/subscriptionResolver');
 
 const {
@@ -2011,6 +2015,33 @@ app.post('/api/mitra/chat', auth(), async (req, res) => {
         }
         console.error('[Abhyas Mitra] Error processing message:', err);
         return res.status(500).json({ error: 'Abhyas Mitra is momentarily unavailable. Please try again.' });
+    }
+});
+
+// -------------------------------------------------------------
+// Deep Zen - Premium Access & Daily Usage Limit (2/day IST)
+// -------------------------------------------------------------
+app.get('/api/deep-zen/status', auth(), async (req, res) => {
+    try {
+        const status = await getDeepZenStatus(req.user);
+        return res.json(status);
+    } catch (err) {
+        console.error('[Deep Zen] Status error:', err.message);
+        return res.status(500).json({ error: 'Failed to load Deep Zen status.' });
+    }
+});
+
+app.post('/api/deep-zen/start', auth(), async (req, res) => {
+    try {
+        const { sessionClientId = '' } = req.body || {};
+        const result = await startDeepZenSession({
+            user: req.user,
+            sessionClientId
+        });
+        return res.status(result.statusCode || (result.allowed ? 200 : 403)).json(result);
+    } catch (err) {
+        console.error('[Deep Zen] Start error:', err.message);
+        return res.status(500).json({ error: 'Failed to start Deep Zen session.' });
     }
 });
 

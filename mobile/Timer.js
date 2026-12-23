@@ -16,6 +16,7 @@ import Svg, {
   Stop,
   Ellipse,
 } from 'react-native-svg';
+import { Ionicons } from '@expo/vector-icons';
 import {
   getTranslation,
   getSubjectName,
@@ -56,6 +57,9 @@ export default function Timer({
   deepZenUnlocked = false,
   setDeepZenUnlocked,
   deepZenLocked = false,
+  deepZenUsage = null,
+  deepZenStarting = false,
+  onOpenUpgrade,
   requestExitFocus,
   theme,
   isDarkMode = false,
@@ -84,6 +88,40 @@ export default function Timer({
 
   // Lock controls only after a Deep Zen session has started
   const deepZenSessionLocked = deepZenLocked && (running || elapsed > 0 || saving);
+  const [showDeepZenLockCard, setShowDeepZenLockCard] = useState(false);
+
+  const isDeepZenPremium = Boolean(deepZenUsage?.isPremium);
+  const deepZenUsedCount = Number(deepZenUsage?.usedCount || 0);
+  const deepZenDailyLimit =
+    deepZenUsage && typeof deepZenUsage.dailyLimit === 'number'
+      ? deepZenUsage.dailyLimit
+      : (isDeepZenPremium ? 2 : 1);
+  const deepZenRemainingCount =
+    deepZenUsage && typeof deepZenUsage.remainingCount === 'number'
+      ? deepZenUsage.remainingCount
+      : Math.max(0, deepZenDailyLimit - deepZenUsedCount);
+  const isDeepZenLimitReached = Boolean(
+    deepZenUsage && (deepZenUsage.limitReached || deepZenRemainingCount <= 0)
+  );
+  const isDeepZenStartBlocked = Boolean(
+    zenMode === 'Deep Zen' && elapsed === 0 && isDeepZenLimitReached
+  );
+
+  const formatDeepZenReset = (iso) => {
+    try {
+      const d = iso ? new Date(iso) : new Date();
+      return d.toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: 'numeric',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true
+      }) + ' IST';
+    } catch {
+      return '12:00 AM IST';
+    }
+  };
 
   // Helper: Format seconds to MM:SS or HH:MM:SS
   const formatTime = (totalSeconds) => {
@@ -346,7 +384,9 @@ export default function Timer({
         {/* Zen Style Selector */}
         <View style={styles.segmentGroup}>
           {['Light Zen', 'Deep Zen'].map((item) => {
-            const unavailable = mode === 'Stopwatch' && item === 'Deep Zen';
+            const isDeepItem = item === 'Deep Zen';
+            const unavailable = mode === 'Stopwatch' && isDeepItem;
+            const lockedForFreeLimit = isDeepItem && !isDeepZenPremium && isDeepZenLimitReached;
             const label = item === 'Light Zen' ? t('lightZen', 'Light') : t('deepZen', 'Deep');
 
             return (
@@ -357,27 +397,143 @@ export default function Timer({
                   { backgroundColor: C.white, borderColor: C.line },
                   zenMode === item && { backgroundColor: C.blue, borderColor: C.blue },
                   unavailable && { opacity: 0.35 },
+                  lockedForFreeLimit && !unavailable && { borderColor: '#F59E0B' },
                 ]}
                 disabled={unavailable || running || elapsed > 0 || saving}
                 onPress={() => {
+                  if (lockedForFreeLimit) {
+                    setShowDeepZenLockCard(true);
+                    return;
+                  }
+                  setShowDeepZenLockCard(false);
                   setDeepZenUnlocked?.(false);
                   setZenMode?.(item);
                 }}
               >
-                <Text
-                  style={[
-                    styles.segmentText,
-                    { color: C.muted },
-                    zenMode === item && { color: '#ffffff', fontWeight: '700' },
-                  ]}
-                >
-                  {label}
-                </Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4 }}>
+                  <Text
+                    style={[
+                      styles.segmentText,
+                      { color: C.muted },
+                      zenMode === item && { color: '#ffffff', fontWeight: '700' },
+                    ]}
+                  >
+                    {label}
+                  </Text>
+                  {lockedForFreeLimit && (
+                    <Ionicons name="lock-closed" size={11} color="#B45309" />
+                  )}
+                </View>
               </TouchableOpacity>
             );
           })}
         </View>
       </View>
+
+      {/* Free User Deep Zen Limit Reached Lock Notice */}
+      {showDeepZenLockCard && !isDeepZenPremium && isDeepZenLimitReached && (
+        <View
+          style={{
+            marginTop: 10,
+            padding: 12,
+            borderRadius: 12,
+            borderWidth: 1,
+            backgroundColor: isDarkMode ? '#2A2210' : '#FFFBEB',
+            borderColor: isDarkMode ? '#92400E' : '#FCD34D',
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Ionicons name="lock-closed" size={16} color="#B45309" />
+            <Text style={{ flex: 1, fontSize: 12.5, fontWeight: '600', color: isDarkMode ? '#FDE68A' : '#78350F', lineHeight: 18 }}>
+              Your free Deep Zen session for today has been used.
+            </Text>
+            <TouchableOpacity onPress={() => setShowDeepZenLockCard(false)} hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
+              <Ionicons name="close" size={16} color={isDarkMode ? '#FDE68A' : '#92400E'} />
+            </TouchableOpacity>
+          </View>
+          <Text style={{ fontSize: 11, fontWeight: '600', color: isDarkMode ? '#FCD34D' : '#92400E' }}>
+            {`Remaining: 0/1 • Resets at ${formatDeepZenReset(deepZenUsage?.resetAt)}`}
+          </Text>
+          <TouchableOpacity
+            onPress={() => {
+              setShowDeepZenLockCard(false);
+              onOpenUpgrade?.();
+            }}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              backgroundColor: '#D97706',
+              paddingVertical: 8,
+              borderRadius: 10,
+            }}
+          >
+            <Ionicons name="star" size={13} color="#FFFFFF" />
+            <Text style={{ color: '#FFFFFF', fontSize: 12.5, fontWeight: '700' }}>
+              Upgrade to Premium
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Deep Zen Daily Usage Banner (Free: 1/day, Premium: 2/day) */}
+      {zenMode === 'Deep Zen' && (
+        <View
+          style={{
+            marginTop: 10,
+            paddingHorizontal: 12,
+            paddingVertical: 9,
+            borderRadius: 12,
+            borderWidth: 1,
+            gap: 6,
+            backgroundColor: isDeepZenLimitReached
+              ? (isDarkMode ? '#2D1719' : '#FEF2F2')
+              : (isDarkMode ? '#142921' : '#ECFDF5'),
+            borderColor: isDeepZenLimitReached
+              ? (isDarkMode ? '#7F1D1D' : '#FCA5A5')
+              : (isDarkMode ? '#1F5C45' : '#6EE7B7'),
+          }}
+        >
+          {isDeepZenLimitReached ? (
+            <>
+              <Text style={{ fontSize: 12.5, fontWeight: '700', color: isDarkMode ? '#FECACA' : '#991B1B' }}>
+                {isDeepZenPremium
+                  ? 'Your daily Deep Zen limit is completed. You can use Deep Zen again tomorrow.'
+                  : 'Your free Deep Zen session for today has been used.'}
+              </Text>
+              <Text style={{ fontSize: 11, fontWeight: '600', color: isDarkMode ? '#FCA5A5' : '#B91C1C' }}>
+                {`Remaining: ${deepZenRemainingCount}/${deepZenDailyLimit} • Resets at ${formatDeepZenReset(deepZenUsage?.resetAt)}`}
+              </Text>
+              {!isDeepZenPremium && (
+                <TouchableOpacity
+                  onPress={() => onOpenUpgrade?.()}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 6,
+                    backgroundColor: '#D97706',
+                    paddingVertical: 7,
+                    borderRadius: 10,
+                    marginTop: 2,
+                  }}
+                >
+                  <Ionicons name="star" size={13} color="#FFFFFF" />
+                  <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>
+                    Upgrade to Premium
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </>
+          ) : (
+            <Text style={{ fontSize: 12, fontWeight: '700', color: isDarkMode ? '#A7F3D0' : '#065F46' }}>
+              {`Deep Zen Usage: ${deepZenUsedCount}/${deepZenDailyLimit} used • ${deepZenRemainingCount}/${deepZenDailyLimit} remaining`}
+            </Text>
+          )}
+        </View>
+      )}
 
       {/* ========================================================= */}
       {/* 1. CUSTOM DURATION & 2. OR ENTER YOUR OWN TIME (MINUTES)  */}
@@ -635,19 +791,23 @@ export default function Timer({
           style={[
             styles.primaryButton,
             { backgroundColor: C.blue },
-            (saving || (deepZenSessionLocked && running)) && styles.disabledButton,
+            (saving || deepZenStarting || (deepZenSessionLocked && running) || isDeepZenStartBlocked) && styles.disabledButton,
           ]}
-          disabled={saving || (deepZenSessionLocked && running)}
+          disabled={saving || deepZenStarting || (deepZenSessionLocked && running) || isDeepZenStartBlocked}
           onPress={running ? pauseSession : startSession}
         >
           <Text style={styles.primaryText}>
             {saving
               ? t('saving', 'Saving...')
-              : running
-                ? t('pauseTimer', 'Pause Session')
-                : elapsed > 0
-                  ? t('resumeTimer', 'Resume Session')
-                  : t('startTimer', 'Start Focus Session')}
+              : deepZenStarting
+                ? 'Starting Deep Zen...'
+                : running
+                  ? t('pauseTimer', 'Pause Session')
+                  : elapsed > 0
+                    ? t('resumeTimer', 'Resume Session')
+                    : isDeepZenStartBlocked && isDeepZenLimitReached
+                      ? `Deep Zen Limit Reached (${deepZenDailyLimit}/${deepZenDailyLimit})`
+                      : t('startTimer', 'Start Focus Session')}
           </Text>
         </TouchableOpacity>
 

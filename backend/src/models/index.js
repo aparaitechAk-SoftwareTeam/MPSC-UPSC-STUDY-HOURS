@@ -11,6 +11,7 @@ const Subscription = require('./Subscription');
 const SubscriptionAuditLog = require('./SubscriptionAuditLog');
 const Otp = require('./Otp');
 const MitraUsage = require('./MitraUsage');
+const DeepZenUsage = require('./DeepZenUsage');
 
 module.exports = {
   User,
@@ -25,5 +26,6 @@ module.exports = {
   Subscription,
   SubscriptionAuditLog,
   Otp,
-  MitraUsage
+  MitraUsage,
+  DeepZenUsage
 };
